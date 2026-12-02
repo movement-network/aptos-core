@@ -169,23 +169,22 @@ pub struct ValidatorVerifier {
 /// an unbounded length prefix lets a single message force hundreds of thousands of decompressions
 /// (tens of seconds of CPU). The real validator set is tiny (tens); 65536 is far above any
 /// legitimate set yet bounds the work. Partial backport of aptos-core #20426.
-const MAX_VALIDATOR_SET_SIZE: usize = 65536;
+pub(crate) const MAX_VALIDATOR_SET_SIZE: usize = 65536;
 
-/// Deserializes the validator vector, rejecting an oversized length prefix BEFORE any element
-/// (and thus any G1 decompression) is decoded.
-fn deserialize_bounded_validator_infos<'de, D>(
-    deserializer: D,
-) -> Result<Vec<ValidatorConsensusInfo>, D::Error>
+/// Deserializes a `Vec<T>` of validator entries, rejecting a length prefix above
+/// `MAX_VALIDATOR_SET_SIZE` BEFORE any element (and thus any G1 decompression) is decoded.
+pub(crate) fn deserialize_bounded_vec<'de, D, T>(deserializer: D) -> Result<Vec<T>, D::Error>
 where
     D: Deserializer<'de>,
+    T: Deserialize<'de>,
 {
-    struct BoundedVecVisitor;
+    struct BoundedVecVisitor<T>(std::marker::PhantomData<T>);
 
-    impl<'de> Visitor<'de> for BoundedVecVisitor {
-        type Value = Vec<ValidatorConsensusInfo>;
+    impl<'de, T: Deserialize<'de>> Visitor<'de> for BoundedVecVisitor<T> {
+        type Value = Vec<T>;
 
         fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
-            f.write_str("a sequence of validator infos")
+            f.write_str("a bounded sequence of validator entries")
         }
 
         fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
@@ -197,18 +196,22 @@ where
                     len, MAX_VALIDATOR_SET_SIZE
                 )));
             }
-            let mut infos = Vec::with_capacity(len);
-            while let Some(info) = seq.next_element()? {
-                if infos.len() >= MAX_VALIDATOR_SET_SIZE {
-                    return Err(A::Error::custom("validator set too large"));
+            let mut items = Vec::with_capacity(len);
+            // Backstop for deserializers without a size hint: stop before decoding element MAX+1.
+            while items.len() < MAX_VALIDATOR_SET_SIZE {
+                match seq.next_element()? {
+                    Some(item) => items.push(item),
+                    None => return Ok(items),
                 }
-                infos.push(info);
             }
-            Ok(infos)
+            if seq.next_element::<serde::de::IgnoredAny>()?.is_some() {
+                return Err(A::Error::custom("validator set too large"));
+            }
+            Ok(items)
         }
     }
 
-    deserializer.deserialize_seq(BoundedVecVisitor)
+    deserializer.deserialize_seq(BoundedVecVisitor(std::marker::PhantomData))
 }
 
 /// Reconstruct fields from the raw data upon deserialization.
@@ -220,7 +223,7 @@ impl<'de> Deserialize<'de> for ValidatorVerifier {
         #[derive(Deserialize)]
         #[serde(rename = "ValidatorVerifier")]
         struct RawValidatorVerifier {
-            #[serde(deserialize_with = "deserialize_bounded_validator_infos")]
+            #[serde(deserialize_with = "deserialize_bounded_vec")]
             validator_infos: Vec<ValidatorConsensusInfo>,
         }
 
@@ -716,14 +719,17 @@ pub fn random_validator_verifier_with_voting_power(
         ));
         signers.push(random_signer);
     }
-    (signers, match custom_voting_power_quorum {
-        Some(custom_voting_power_quorum) => ValidatorVerifier::new_with_quorum_voting_power(
-            validator_infos,
-            custom_voting_power_quorum,
-        )
-        .expect("Unable to create testing validator verifier"),
-        None => ValidatorVerifier::new(validator_infos),
-    })
+    (
+        signers,
+        match custom_voting_power_quorum {
+            Some(custom_voting_power_quorum) => ValidatorVerifier::new_with_quorum_voting_power(
+                validator_infos,
+                custom_voting_power_quorum,
+            )
+            .expect("Unable to create testing validator verifier"),
+            None => ValidatorVerifier::new(validator_infos),
+        },
+    )
 }
 
 #[cfg(test)]

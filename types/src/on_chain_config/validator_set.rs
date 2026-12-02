@@ -2,7 +2,10 @@
 // Parts of the project are originally copyright © Meta Platforms, Inc.
 // SPDX-License-Identifier: Apache-2.0
 
-use crate::{on_chain_config::OnChainConfig, validator_info::ValidatorInfo};
+use crate::{
+    on_chain_config::OnChainConfig, validator_info::ValidatorInfo,
+    validator_verifier::deserialize_bounded_vec,
+};
 use move_core_types::account_address::AccountAddress;
 #[cfg(any(test, feature = "fuzzing"))]
 use proptest_derive::Arbitrary;
@@ -25,8 +28,11 @@ pub enum ConsensusScheme {
 #[cfg_attr(any(test, feature = "fuzzing"), derive(Arbitrary))]
 pub struct ValidatorSet {
     pub scheme: ConsensusScheme,
+    #[serde(deserialize_with = "deserialize_bounded_vec")]
     pub active_validators: Vec<ValidatorInfo>,
+    #[serde(deserialize_with = "deserialize_bounded_vec")]
     pub pending_inactive: Vec<ValidatorInfo>,
+    #[serde(deserialize_with = "deserialize_bounded_vec")]
     pub pending_active: Vec<ValidatorInfo>,
     pub total_voting_power: u128,
     pub total_joining_power: u128,
@@ -108,5 +114,53 @@ impl IntoIterator for ValidatorSet {
         self.active_validators
             .into_iter()
             .chain(self.pending_inactive)
+    }
+}
+
+#[cfg(test)]
+mod bounded_tests {
+    use super::*;
+    use crate::validator_verifier::MAX_VALIDATOR_SET_SIZE;
+
+    fn leb128(mut n: usize) -> Vec<u8> {
+        let mut out = vec![];
+        while n >= 0x80 {
+            out.push((n & 0x7f) as u8 | 0x80);
+            n >>= 7;
+        }
+        out.push(n as u8);
+        out
+    }
+
+    #[test]
+    fn test_oversized_validator_set_rejected_before_decode() {
+        // scheme, then an oversized active_validators prefix with no entry bytes.
+        for field in 0..3 {
+            let mut bytes = vec![0u8]; // ConsensusScheme::BLS12381
+            for i in 0..3 {
+                if i == field {
+                    bytes.extend(leb128(MAX_VALIDATOR_SET_SIZE + 1));
+                    break;
+                }
+                bytes.push(0); // empty vec
+            }
+            let err = bcs::from_bytes::<ValidatorSet>(&bytes).unwrap_err();
+            assert!(err.to_string().contains("exceeds maximum"), "{}", err);
+        }
+    }
+
+    #[test]
+    fn test_validator_set_roundtrips() {
+        let set = ValidatorSet::new(vec![]);
+        let back: ValidatorSet = bcs::from_bytes(&bcs::to_bytes(&set).unwrap()).unwrap();
+        assert_eq!(set, back);
+    }
+
+    proptest::proptest! {
+        #[test]
+        fn test_validator_set_roundtrips_arbitrary(set in proptest::prelude::any::<ValidatorSet>()) {
+            let back: ValidatorSet = bcs::from_bytes(&bcs::to_bytes(&set).unwrap()).unwrap();
+            proptest::prop_assert_eq!(set, back);
+        }
     }
 }

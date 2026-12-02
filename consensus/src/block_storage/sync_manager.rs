@@ -66,8 +66,7 @@ impl BlockStore {
     pub fn need_sync_for_ledger_info(&self, li: &LedgerInfoWithSignatures) -> bool {
         let block_not_exist = self.ordered_root().round() < li.commit_info().round()
             && !self.block_exists(li.commit_info().id());
-        // TODO move min gap to fallback (30) to config, and if configurable make sure the value is
-        // larger than buffer manager MAX_BACKLOG (20)
+        // TODO move min gap to fallback (30) to config.
         let max_commit_gap = 30.max(2 * self.vote_back_pressure_limit);
         let min_commit_round = li.commit_info().round().saturating_sub(max_commit_gap);
 

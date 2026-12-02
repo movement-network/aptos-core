@@ -84,15 +84,6 @@ pub struct OrderedBlocks {
     pub callback: StateComputerCommitCallBackType,
 }
 
-impl OrderedBlocks {
-    pub fn latest_round(&self) -> Round {
-        self.ordered_blocks
-            .last()
-            .expect("OrderedBlocks empty.")
-            .round()
-    }
-}
-
 pub type BufferItemRootType = Cursor;
 pub type Sender<T> = UnboundedSender<T>;
 pub type Receiver<T> = UnboundedReceiver<T>;
@@ -160,9 +151,7 @@ pub struct BufferManager {
     reset_flag: Arc<AtomicBool>,
     bounded_executor: BoundedExecutor,
     order_vote_enabled: bool,
-    back_pressure_enabled: bool,
     highest_committed_round: Round,
-    latest_round: Round,
 
     // Consensus publisher for downstream observers.
     consensus_observer_config: ConsensusObserverConfig,
@@ -204,7 +193,6 @@ impl BufferManager {
         reset_flag: Arc<AtomicBool>,
         executor: BoundedExecutor,
         order_vote_enabled: bool,
-        back_pressure_enabled: bool,
         highest_committed_round: Round,
         consensus_observer_config: ConsensusObserverConfig,
         consensus_publisher: Option<Arc<ConsensusPublisher>>,
@@ -264,9 +252,7 @@ impl BufferManager {
             reset_flag,
             bounded_executor: executor,
             order_vote_enabled,
-            back_pressure_enabled,
             highest_committed_round,
-            latest_round: highest_committed_round,
             consensus_observer_config,
             consensus_publisher,
 
@@ -599,7 +585,6 @@ impl BufferManager {
             ResetSignal::Stop => self.stop = true,
             ResetSignal::TargetRound(round) => {
                 self.highest_committed_round = round;
-                self.latest_round = round;
 
                 let _ = self.drain_pending_commit_proof_till(round);
             },
@@ -944,12 +929,6 @@ impl BufferManager {
             .set(pending_aggregated as i64);
     }
 
-    fn need_back_pressure(&self) -> bool {
-        const MAX_BACKLOG: Round = 20;
-
-        self.back_pressure_enabled && self.highest_committed_round + MAX_BACKLOG < self.latest_round
-    }
-
     pub async fn start(mut self) {
         info!("Buffer manager starts.");
         let (verified_commit_msg_tx, mut verified_commit_msg_rx) = create_channel();
@@ -976,8 +955,7 @@ impl BufferManager {
         while !self.stop {
             // advancing the root will trigger sending requests to the pipeline
             ::tokio::select! {
-                Some(blocks) = self.block_rx.next(), if !self.need_back_pressure() => {
-                    self.latest_round = blocks.latest_round();
+                Some(blocks) = self.block_rx.next() => {
                     monitor!("buffer_manager_process_ordered", {
                     self.process_ordered_blocks(blocks).await;
                     if self.execution_root.is_none() {
@@ -1024,7 +1002,6 @@ impl BufferManager {
                     })
                 },
                 Some(Ok(round)) = self.persisting_phase_rx.next() => {
-                    // see where `need_backpressure()` is called.
                     self.pending_commit_votes = self.pending_commit_votes.split_off(&(round + 1));
                     self.highest_committed_round = round;
                     self.pending_commit_blocks = self.pending_commit_blocks.split_off(&(round + 1));

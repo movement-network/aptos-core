@@ -165,14 +165,12 @@ impl BlockPayloadStore {
             let block_epoch = ordered_block.epoch();
             let block_round = ordered_block.round();
 
-            // Fetch the block payload
+            // Verify the block payload
             match self.block_payloads.lock().entry((block_epoch, block_round)) {
+                // Get the block payload
                 Entry::Occupied(entry) => {
-                    // Get the block transaction payload
-                    let transaction_payload = match entry.get() {
-                        BlockPayloadStatus::AvailableAndVerified(block_payload) => {
-                            block_payload.transaction_payload()
-                        },
+                    let block_payload = match entry.get() {
+                        BlockPayloadStatus::AvailableAndVerified(block_payload) => block_payload,
                         BlockPayloadStatus::AvailableAndUnverified(_) => {
                             // The payload should have already been verified
                             return Err(Error::InvalidMessageError(format!(
@@ -182,6 +180,29 @@ impl BlockPayloadStore {
                             )));
                         },
                     };
+
+                    // Verify the pre-execution fields in the block payload's block info.
+                    //
+                    // On mismatch we reject without evicting the cached (verified) payload, matching
+                    // upstream. A malicious publisher can therefore wedge this (epoch, round) on the
+                    // fast ordered-block path (a later honest payload is deduped away), but this is
+                    // a bounded liveness degradation, not node death: the observer falls back to
+                    // state sync (sync_to_commit) and keeps making progress. Non-eviction is
+                    // deliberate — evicting on mismatch would open a flush-the-good-entry griefing
+                    // vector with no protocol-level re-send to recover it.
+                    if !block_payload
+                        .block()
+                        .match_ordered_only(&ordered_block.block_info())
+                    {
+                        return Err(Error::InvalidMessageError(format!(
+                            "Payload verification failed! Block info mismatch for epoch: {:?} and round: {:?}. \
+                            Expected block info: {:?}, but found: {:?}",
+                            block_epoch,
+                            block_round,
+                            ordered_block.block_info(),
+                            block_payload.block()
+                        )));
+                    }
 
                     // Get the ordered block payload
                     let ordered_block_payload = match ordered_block.block().payload() {
@@ -196,7 +217,9 @@ impl BlockPayloadStore {
                     };
 
                     // Verify the transaction payload against the ordered block payload
-                    transaction_payload.verify_against_ordered_payload(ordered_block_payload)?;
+                    block_payload
+                        .transaction_payload()
+                        .verify_against_ordered_payload(ordered_block_payload)?;
                 },
                 Entry::Vacant(_) => {
                     // The payload is missing (this should never happen)
@@ -974,6 +997,72 @@ mod test {
         block_payload_store.clear_all_payloads();
 
         // Verify the ordered block and ensure it fails (since the payloads are missing)
+        let error = block_payload_store
+            .verify_payloads_against_ordered_block(&ordered_block)
+            .unwrap_err();
+        assert_matches!(error, Error::InvalidMessageError(_));
+    }
+
+    #[test]
+    fn test_verify_payloads_against_ordered_block_tampered_block_info() {
+        // Create a new block payload store
+        let consensus_observer_config = ConsensusObserverConfig::default();
+        let mut block_payload_store = BlockPayloadStore::new(consensus_observer_config);
+
+        // Add some verified blocks for the current epoch
+        let current_epoch = 0;
+        let num_verified_blocks = 5;
+        let verified_blocks = create_and_add_blocks_to_store(
+            &mut block_payload_store,
+            num_verified_blocks,
+            current_epoch,
+            true,
+        );
+
+        // Create an ordered block using the verified blocks
+        let ordered_block = OrderedBlock::new(
+            verified_blocks.clone(),
+            create_empty_ledger_info(current_epoch),
+        );
+
+        // Verify the ordered block passes before tampering
+        block_payload_store
+            .verify_payloads_against_ordered_block(&ordered_block)
+            .unwrap();
+
+        // Tamper with ONLY the timestamp_usecs of the first block payload's block info, keeping the
+        // block ID and the transaction payload intact. This simulates the actual attack: a malicious
+        // publisher sets a far-future timestamp to force QS batch expiration while keeping the block
+        // ID intact. Preserving the transaction payload isolates the new check: the payload still
+        // matches the ordered block, so verify_against_ordered_payload would pass and only
+        // match_ordered_only() (which compares timestamp_usecs) can catch the tamper. (If the
+        // timestamp check is removed, this test fails.)
+        let tampered_block = &verified_blocks[0];
+        let block_payloads = block_payload_store.get_block_payloads();
+        let mut block_payloads = block_payloads.lock();
+        let entry = block_payloads
+            .get_mut(&(tampered_block.epoch(), tampered_block.round()))
+            .unwrap();
+        let (BlockPayloadStatus::AvailableAndVerified(existing_payload)
+        | BlockPayloadStatus::AvailableAndUnverified(existing_payload)) = entry;
+        let existing_payload = existing_payload.clone();
+        let original = existing_payload.block();
+        let tampered_block_info = BlockInfo::new(
+            original.epoch(),
+            original.round(),
+            original.id(), // Correct block ID (attacker copies the real one)
+            original.executed_state_id(),
+            original.version(),
+            original.timestamp_usecs().wrapping_add(1_000_000), // only the timestamp is tampered
+            original.next_epoch_state().cloned(),
+        );
+        *entry = BlockPayloadStatus::AvailableAndVerified(BlockPayload::new(
+            tampered_block_info,
+            existing_payload.transaction_payload().clone(),
+        ));
+        drop(block_payloads);
+
+        // Verify the ordered block fails due to the tampered block info
         let error = block_payload_store
             .verify_payloads_against_ordered_block(&ordered_block)
             .unwrap_err();

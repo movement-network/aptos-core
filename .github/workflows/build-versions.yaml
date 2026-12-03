@@ -1,7 +1,12 @@
 name: "🔨 Build Version"
 run-name: "Building version for ${{ inputs.ref || github.ref_name }}${{ inputs.request_id && format(' [{0}]', inputs.request_id) || '' }}"
 on:
+  # Release images only for m1 and tags; any other ref can be built with workflow_dispatch.
   push:
+    branches:
+      - m1
+    tags:
+      - "**"
   workflow_dispatch:
     inputs:
       ref:

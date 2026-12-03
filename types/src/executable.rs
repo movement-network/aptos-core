@@ -11,9 +11,17 @@ pub trait ModulePath {
     fn is_module_path(&self) -> bool;
 
     fn from_address_and_module_name(address: &AccountAddress, module_name: &IdentStr) -> Self;
+
+    /// Size of the key in bytes, used to bound the bytes carried by block epilogue hot-state
+    /// promotions.
+    fn key_size_bytes(&self) -> usize;
 }
 
 impl ModulePath for StateKey {
+    fn key_size_bytes(&self) -> usize {
+        self.size()
+    }
+
     fn is_module_path(&self) -> bool {
         matches!(self.inner(), StateKeyInner::AccessPath(ap) if ap.is_code())
     }

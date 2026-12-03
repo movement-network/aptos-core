@@ -509,7 +509,7 @@ fn naive_run_blocks(blocks: Vec<(Vec<UserTxn>, bool)>) -> (Vec<Txn>, StateByVers
             .get_state(next_version.checked_sub(1))
             .clone();
         let mut op_accu =
-            BlockHotStateOpAccumulator::<StateKey, _>::new_with_config(&base_view, 10, 50);
+            BlockHotStateOpAccumulator::<StateKey, _>::new_with_config(&base_view, 10, usize::MAX, 50);
         for txn in block_txns {
             state_by_version.append_version(txn.writes.iter().map(|(k, v)| (k, v.as_ref())));
             op_accu.add_transaction(txn.writes.iter().map(|(k, _v)| k), txn.reads.iter());

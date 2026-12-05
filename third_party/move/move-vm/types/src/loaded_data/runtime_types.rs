@@ -263,7 +263,12 @@ pub struct StructIdentifier {
     pub name: Identifier,
 }
 
-#[derive(Debug, Clone, Eq, Hash, Ord, PartialEq, PartialOrd)]
+/// Runtime type representation.
+///
+/// Does not implement [Ord]: struct types are compared by [StructNameIndex], which is assigned in
+/// module load order and differs between nodes. Any ordering derived from it is not
+/// deterministic, so it must not be used for anything that affects execution results.
+#[derive(Debug, Clone, Eq, Hash, PartialEq)]
 pub enum Type {
     Bool,
     U8,

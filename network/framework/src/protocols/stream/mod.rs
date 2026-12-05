@@ -113,6 +113,10 @@ impl InboundStream {
             "Error message is not expected for stream"
         );
         ensure!(
+            header.num_fragments > 0,
+            "Stream header must have at least one fragment"
+        );
+        ensure!(
             header.num_fragments as usize <= max_fragments,
             "Stream header exceeds max fragments limit"
         );
@@ -130,12 +134,21 @@ impl InboundStream {
             "Stream fragment from a different request"
         );
         ensure!(
-            self.current_fragment_id + 1 == fragment.fragment_id,
+            self.current_fragment_id < self.num_fragments,
+            "Stream already received all {} fragments",
+            self.num_fragments
+        );
+        let next_fragment_id = self
+            .current_fragment_id
+            .checked_add(1)
+            .ok_or_else(|| anyhow::anyhow!("Stream fragment id overflowed"))?;
+        ensure!(
+            next_fragment_id == fragment.fragment_id,
             "Unexpected fragment id, expected {}, got {}",
-            self.current_fragment_id + 1,
+            next_fragment_id,
             fragment.fragment_id
         );
-        self.current_fragment_id += 1;
+        self.current_fragment_id = next_fragment_id;
         let raw_data = &mut fragment.raw_data;
         match &mut self.message {
             NetworkMessage::Error(_) => panic!("StreamHeader with Error should be rejected"),
@@ -188,8 +201,8 @@ impl OutboundStream {
             self.max_message_size,
         );
         ensure!(
-            message.data_len() >= self.max_frame_size,
-            "Message length {} is smaller than frame size {}, should not go through stream",
+            message.data_len() > self.max_frame_size,
+            "Message length {} does not exceed frame size {}, should not go through stream",
             message.data_len(),
             self.max_frame_size,
         );
@@ -232,5 +245,99 @@ impl OutboundStream {
                 .await?;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod test {
+    use super::*;
+    use crate::{protocols::wire::messaging::v1::DirectSendMsg, ProtocolId};
+
+    const MAX_FRAGMENTS: usize = 16;
+
+    fn header(request_id: u32, num_fragments: u8) -> StreamHeader {
+        StreamHeader {
+            request_id,
+            num_fragments,
+            message: NetworkMessage::DirectSendMsg(DirectSendMsg {
+                protocol_id: ProtocolId::MempoolDirectSend,
+                priority: 0,
+                raw_msg: vec![0],
+            }),
+        }
+    }
+
+    fn fragment(request_id: u32, fragment_id: u8) -> StreamFragment {
+        StreamFragment {
+            request_id,
+            fragment_id,
+            raw_data: vec![fragment_id],
+        }
+    }
+
+    #[test]
+    fn zero_fragment_header_is_rejected() {
+        let mut buffer = InboundStreamBuffer::new(MAX_FRAGMENTS);
+        assert!(buffer.new_stream(header(1, 0)).is_err());
+
+        // No stream was opened, so fragments cannot be buffered against it.
+        // Sending enough fragments to overflow a u8 counter must not panic.
+        for fragment_id in 0..=u8::MAX {
+            assert!(buffer.append_fragment(fragment(1, fragment_id)).is_err());
+        }
+        assert!(buffer.append_fragment(fragment(1, 1)).is_err());
+    }
+
+    #[test]
+    fn header_above_max_fragments_is_rejected() {
+        let mut buffer = InboundStreamBuffer::new(MAX_FRAGMENTS);
+        assert!(buffer
+            .new_stream(header(1, MAX_FRAGMENTS as u8 + 1))
+            .is_err());
+    }
+
+    #[test]
+    fn stream_completes_after_num_fragments() {
+        let mut buffer = InboundStreamBuffer::new(MAX_FRAGMENTS);
+        buffer.new_stream(header(1, 3)).unwrap();
+        assert!(buffer.append_fragment(fragment(1, 1)).unwrap().is_none());
+        assert!(buffer.append_fragment(fragment(1, 2)).unwrap().is_none());
+        let message = buffer.append_fragment(fragment(1, 3)).unwrap().unwrap();
+        match message {
+            NetworkMessage::DirectSendMsg(msg) => assert_eq!(msg.raw_msg, vec![0, 1, 2, 3]),
+            other => panic!("unexpected message {:?}", other),
+        }
+        // The completed stream is removed; a further fragment is an error.
+        assert!(buffer.append_fragment(fragment(1, 4)).is_err());
+    }
+
+    #[test]
+    fn extra_fragment_beyond_num_fragments_is_rejected() {
+        let mut stream = InboundStream::new(header(1, 2), MAX_FRAGMENTS).unwrap();
+        assert!(!stream.append_fragment(fragment(1, 1)).unwrap());
+        assert!(stream.append_fragment(fragment(1, 2)).unwrap());
+        assert!(stream.append_fragment(fragment(1, 3)).is_err());
+    }
+
+    #[test]
+    fn full_u8_stream_does_not_overflow() {
+        let max = u8::MAX as usize;
+        let mut stream = InboundStream::new(header(1, u8::MAX), max).unwrap();
+        for fragment_id in 1..u8::MAX {
+            assert!(!stream.append_fragment(fragment(1, fragment_id)).unwrap());
+        }
+        assert!(stream.append_fragment(fragment(1, u8::MAX)).unwrap());
+        // current_fragment_id is now u8::MAX; another fragment must be an
+        // error, not an arithmetic overflow panic.
+        assert!(stream.append_fragment(fragment(1, 0)).is_err());
+        assert!(stream.append_fragment(fragment(1, u8::MAX)).is_err());
+    }
+
+    #[test]
+    fn out_of_order_and_foreign_fragments_are_rejected() {
+        let mut stream = InboundStream::new(header(1, 3), MAX_FRAGMENTS).unwrap();
+        assert!(stream.append_fragment(fragment(1, 2)).is_err());
+        assert!(stream.append_fragment(fragment(2, 1)).is_err());
+        assert!(!stream.append_fragment(fragment(1, 1)).unwrap());
     }
 }

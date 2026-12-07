@@ -150,7 +150,9 @@ pub enum FeatureFlag {
     /// user-defined error constants whose lower bits happen to coincide.
     EXTRACT_ABORT_INFO_EXACT_MATCH = 225,
     /// Charge `bcs::to_bytes` and `bcs::serialized_size` per input value node
-    /// instead of only per output byte. Not a default: governance enables it once
+    /// instead of only per output byte, and charge execution gas per value node
+    /// for values deserialized by resource loads, `util::from_bytes`, the table
+    /// natives and `object::exists_at`. Not a default: governance enables it once
     /// every validator runs a binary that has the charge.
     METER_VALUE_GRAPH_TRAVERSALS = 226,
 }

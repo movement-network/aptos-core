@@ -3,19 +3,26 @@
 
 use crate::errors::{LimitExceededError, SafeNativeError, SafeNativeResult};
 use aptos_gas_algebra::{
-    AbstractValueSize, DynamicExpression, GasExpression, GasQuantity, InternalGasUnit,
+    AbstractValueSize, DynamicExpression, GasExpression, GasQuantity,
+    InternalGasPerAbstractValueUnit, InternalGasUnit,
 };
 use aptos_gas_schedule::{
     gas_feature_versions::RELEASE_V1_32, AbstractValueSizeGasParameters, MiscGasParameters,
     NativeGasParameters,
 };
-use aptos_types::on_chain_config::{Features, TimedFeatureFlag, TimedFeatures};
-use move_binary_format::errors::{PartialVMResult, VMResult};
+use aptos_types::on_chain_config::{FeatureFlag, Features, TimedFeatureFlag, TimedFeatures};
+use move_binary_format::errors::{PartialVMError, PartialVMResult, VMResult};
 use move_core_types::{
-    gas_algebra::InternalGas, identifier::Identifier, language_storage::ModuleId,
+    account_address::AccountAddress,
+    gas_algebra::{InternalGas, NumBytes},
+    identifier::Identifier,
+    language_storage::ModuleId,
 };
 use move_vm_runtime::{native_functions::NativeContext, Function};
-use move_vm_types::values::Value;
+use move_vm_types::{
+    loaded_data::runtime_types::Type,
+    values::{GlobalValue, Value},
+};
 use std::{
     ops::{Deref, DerefMut},
     sync::Arc,
@@ -95,6 +102,54 @@ impl SafeNativeContext<'_, '_, '_, '_> {
                 Ok(())
             }
         }
+    }
+
+    /// Loads resource from global storage for immutable borrow.
+    /// Returns the value, the number of bytes loaded, and the heap
+    /// size and the value size of the loaded data.
+    pub fn load_resource_with_abs_sizes(
+        &mut self,
+        address: AccountAddress,
+        ty: &Type,
+    ) -> PartialVMResult<(
+        &GlobalValue,
+        Option<NumBytes>,
+        Option<(u64, AbstractValueSize)>,
+    )> {
+        let (gv, num_bytes) = self.inner.load_resource(address, ty)?;
+        // Sizes are only computed when value-node metering is enabled and the resource
+        // was just loaded. Fields are read directly so their borrows stay disjoint from
+        // the mutable borrow behind `gv`.
+        let calculate_abs_size = self
+            .features
+            .is_enabled(FeatureFlag::METER_VALUE_GRAPH_TRAVERSALS);
+        let amount = if calculate_abs_size && num_bytes.is_some() {
+            gv.view()
+                .map(|val| {
+                    let (heap_size, val_size) = self
+                        .misc_gas_params
+                        .abs_val
+                        .abstract_heap_and_value_size(&val, self.gas_feature_version)?;
+                    Ok::<_, PartialVMError>((u64::from(heap_size), val_size))
+                })
+                .transpose()?
+        } else {
+            None
+        };
+        Ok((gv, num_bytes, amount))
+    }
+
+    /// Charges gas proportional to the number of value nodes.
+    pub fn charge_value_traversal(&mut self, val_size: AbstractValueSize) -> SafeNativeResult<()> {
+        // Set to 3x `cmp::compare`'s base and per-abstract-value-unit costs
+        // (367 and 14).
+        // TODO: add these to the gas schedule.
+        const PER_VALUE_TRAVERSAL_BASE: InternalGas = InternalGas::new(1101);
+        const PER_VALUE_TRAVERSAL_PER_ABS_VAL_UNIT: InternalGasPerAbstractValueUnit =
+            InternalGasPerAbstractValueUnit::new(42);
+
+        self.charge(PER_VALUE_TRAVERSAL_BASE + PER_VALUE_TRAVERSAL_PER_ABS_VAL_UNIT * val_size)?;
+        Ok(())
     }
 
     /// Returns true if native functions have access to gas meter and cah charge gas. Otherwise,

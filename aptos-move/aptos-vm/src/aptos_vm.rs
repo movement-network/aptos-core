@@ -290,7 +290,7 @@ impl AptosVM {
     }
 
     #[inline(always)]
-    fn features(&self) -> &Features {
+    pub(crate) fn features(&self) -> &Features {
         self.move_vm.env.features()
     }
 
@@ -2007,6 +2007,8 @@ impl AptosVM {
                     is_approved_gov_script,
                     meter_balance,
                     &NoopBlockSynchronizationKillSwitch {},
+                    self.features()
+                        .is_enabled(FeatureFlag::METER_VALUE_GRAPH_TRAVERSALS),
                 ))
             },
         )
@@ -2025,7 +2027,23 @@ impl AptosVM {
             code_storage,
             txn,
             log_context,
-            make_prod_gas_meter,
+            |gas_feature_version,
+             vm_gas_params,
+             storage_gas_params,
+             is_approved_gov_script,
+             meter_balance,
+             block_synchronization_kill_switch| {
+                make_prod_gas_meter(
+                    gas_feature_version,
+                    vm_gas_params,
+                    storage_gas_params,
+                    is_approved_gov_script,
+                    meter_balance,
+                    block_synchronization_kill_switch,
+                    self.features()
+                        .is_enabled(FeatureFlag::METER_VALUE_GRAPH_TRAVERSALS),
+                )
+            },
         ) {
             Ok((vm_status, vm_output, _gas_meter)) => (vm_status, vm_output),
             Err(vm_status) => {
@@ -2351,6 +2369,8 @@ impl AptosVM {
             /* is_approved_gov_script */ false,
             max_gas_amount.into(),
             &NoopBlockSynchronizationKillSwitch {},
+            vm.features()
+                .is_enabled(FeatureFlag::METER_VALUE_GRAPH_TRAVERSALS),
         );
 
         let resolver = state_view.as_move_resolver();
@@ -2857,6 +2877,8 @@ impl VMValidator for AptosVM {
             is_approved_gov_script,
             initial_balance,
             &NoopBlockSynchronizationKillSwitch {},
+            self.features()
+                .is_enabled(FeatureFlag::METER_VALUE_GRAPH_TRAVERSALS),
         );
         let storage = TraversalStorage::new();
 

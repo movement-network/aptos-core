@@ -35,15 +35,19 @@ pub fn make_prod_gas_meter<T: BlockSynchronizationKillSwitch>(
     is_approved_gov_script: bool,
     meter_balance: Gas,
     block_synchronization_kill_switch: &T,
+    meter_value_nodes_on_deserialize: bool,
 ) -> ProdGasMeter<T> {
-    MemoryTrackedGasMeter::new(StandardGasMeter::new(StandardGasAlgebra::new(
-        gas_feature_version,
-        vm_gas_params,
-        storage_gas_params,
-        is_approved_gov_script,
-        meter_balance,
-        block_synchronization_kill_switch,
-    )))
+    MemoryTrackedGasMeter::new(StandardGasMeter::new(
+        StandardGasAlgebra::new(
+            gas_feature_version,
+            vm_gas_params,
+            storage_gas_params,
+            is_approved_gov_script,
+            meter_balance,
+            block_synchronization_kill_switch,
+        ),
+        meter_value_nodes_on_deserialize,
+    ))
 }
 
 pub(crate) fn check_gas(

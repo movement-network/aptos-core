@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use crate::traits::{AptosGasMeter, GasAlgebra};
-use aptos_gas_algebra::{Fee, FeePerGasUnit, NumTypeNodes};
+use aptos_gas_algebra::{Fee, FeePerGasUnit, InternalGasPerAbstractValueUnit, NumTypeNodes};
 use aptos_gas_schedule::{
     gas_feature_versions::*,
     gas_params::{instr::*, txn::*},
@@ -26,19 +26,33 @@ use move_vm_types::{
     views::{TypeView, ValueView},
 };
 
+// Charges for traversing the value graph produced when a resource is loaded and
+// deserialized by the interpreter. Mirrors the serialize-side `bcs` traversal
+// pricing (3x `cmp::compare`'s base and per-abstract-value-unit costs, 367 and 14).
+// TODO: add these to the gas schedule.
+const LOAD_RESOURCE_PER_VALUE_TRAVERSAL_BASE: InternalGas = InternalGas::new(1101);
+const LOAD_RESOURCE_PER_VALUE_TRAVERSAL_PER_ABS_VAL_UNIT: InternalGasPerAbstractValueUnit =
+    InternalGasPerAbstractValueUnit::new(42);
+
 /// The official gas meter used inside the Aptos VM.
 /// It maintains an internal gas counter, measured in internal gas units, and carries an environment
 /// consisting all the gas parameters, which it can lookup when performing gas calculations.
 pub struct StandardGasMeter<A> {
     algebra: A,
+    /// Whether to charge execution gas for the value graph produced on a
+    /// resource load.
+    meter_value_nodes_on_deserialize: bool,
 }
 
 impl<A> StandardGasMeter<A>
 where
     A: GasAlgebra,
 {
-    pub fn new(algebra: A) -> Self {
-        Self { algebra }
+    pub fn new(algebra: A, meter_value_nodes_on_deserialize: bool) -> Self {
+        Self {
+            algebra,
+            meter_value_nodes_on_deserialize,
+        }
     }
 
     pub fn feature_version(&self) -> u64 {
@@ -216,6 +230,26 @@ where
         if self.feature_version() <= 8 && val.is_none() && bytes_loaded != 0.into() {
             return Err(PartialVMError::new(StatusCode::UNKNOWN_INVARIANT_VIOLATION_ERROR).with_message("in legacy versions, number of bytes loaded must be zero when the resource does not exist ".to_string()));
         }
+
+        // The interpreter only calls this on a cache miss, i.e., a real load
+        // and deserialize, so each loaded value is charged exactly once. The
+        // IO charge below reflects only the stored blob length, but a value
+        // can amplify into a graph orders of magnitude larger; charge the
+        // execution gas proportional to that graph.
+        if self.meter_value_nodes_on_deserialize {
+            if let Some(val) = &val {
+                let size = self
+                    .vm_gas_params()
+                    .misc
+                    .abs_val
+                    .abstract_value_size(val, self.feature_version())?;
+                self.algebra.charge_execution(
+                    LOAD_RESOURCE_PER_VALUE_TRAVERSAL_BASE
+                        + LOAD_RESOURCE_PER_VALUE_TRAVERSAL_PER_ABS_VAL_UNIT * size,
+                )?;
+            }
+        }
+
         let cost = self
             .io_pricing()
             .calculate_read_gas(val.is_some(), bytes_loaded);
@@ -598,5 +632,86 @@ where
         self.algebra
             .charge_execution(KEYLESS_BASE_COST)
             .map_err(|e| e.finish(Location::Undefined))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::StandardGasAlgebra;
+    use aptos_gas_schedule::{InitialGasSchedule, VMGasParameters, LATEST_GAS_FEATURE_VERSION};
+    use aptos_vm_types::{
+        resolver::NoopBlockSynchronizationKillSwitch, storage::StorageGasParameters,
+    };
+    use move_core_types::language_storage::TypeTag;
+    use move_vm_types::values::Value;
+
+    struct DummyType;
+
+    impl TypeView for DummyType {
+        fn to_type_tag(&self) -> TypeTag {
+            TypeTag::Bool
+        }
+    }
+
+    /// Charges one resource load and returns the execution and IO gas it used.
+    fn charge_load(
+        meter_value_nodes_on_deserialize: bool,
+        val: Option<&Value>,
+        bytes_loaded: u64,
+    ) -> (InternalGas, InternalGas) {
+        let kill_switch = NoopBlockSynchronizationKillSwitch {};
+        let mut meter = StandardGasMeter::new(
+            StandardGasAlgebra::new(
+                LATEST_GAS_FEATURE_VERSION,
+                VMGasParameters::initial(),
+                StorageGasParameters::latest(),
+                false,
+                10_000_000u64,
+                &kill_switch,
+            ),
+            meter_value_nodes_on_deserialize,
+        );
+        meter
+            .charge_load_resource(
+                AccountAddress::ZERO,
+                DummyType,
+                val,
+                NumBytes::new(bytes_loaded),
+            )
+            .unwrap();
+        (
+            meter.algebra().execution_gas_used(),
+            meter.algebra().io_gas_used(),
+        )
+    }
+
+    #[test]
+    fn test_load_resource_value_node_metering() {
+        let val = Value::vector_u64(vec![0; 100]);
+        let size = VMGasParameters::initial()
+            .misc
+            .abs_val
+            .abstract_value_size(&val, LATEST_GAS_FEATURE_VERSION)
+            .unwrap();
+
+        let (execution_off, io_off) = charge_load(false, Some(&val), 808);
+        let (execution_on, io_on) = charge_load(true, Some(&val), 808);
+
+        // Off: a load costs IO only, as before the flag existed.
+        assert_eq!(execution_off, 0.into());
+        // On: the same IO plus execution gas for the value graph.
+        assert_eq!(io_on, io_off);
+        assert_eq!(
+            execution_on,
+            LOAD_RESOURCE_PER_VALUE_TRAVERSAL_BASE
+                + LOAD_RESOURCE_PER_VALUE_TRAVERSAL_PER_ABS_VAL_UNIT * size
+        );
+    }
+
+    #[test]
+    fn test_load_missing_resource_not_value_metered() {
+        let (execution, _) = charge_load(true, None, 0);
+        assert_eq!(execution, 0.into());
     }
 }

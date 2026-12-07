@@ -12,6 +12,7 @@ mod aggregator_v2_runtime_checks;
 mod allowlist_recovery;
 mod any;
 mod attributes;
+mod bcs;
 mod chain_id;
 mod code_publishing;
 mod common;

@@ -5,11 +5,13 @@
 // Copyright (c) The Move Contributors
 // SPDX-License-Identifier: Apache-2.0
 
+use aptos_gas_algebra::{InternalGas, InternalGasPerAbstractValueUnit};
 use aptos_gas_schedule::gas_params::natives::move_stdlib::*;
 use aptos_native_interface::{
     safely_pop_arg, RawSafeNative, SafeNativeBuilder, SafeNativeContext, SafeNativeError,
     SafeNativeResult,
 };
+use aptos_types::on_chain_config::FeatureFlag;
 use move_core_types::{
     account_address::AccountAddress,
     gas_algebra::{NumBytes, NumTypeNodes},
@@ -26,6 +28,13 @@ use move_vm_types::{
 };
 use smallvec::{smallvec, SmallVec};
 use std::collections::VecDeque;
+
+// Set to 3x `cmp::compare`'s base and per-abstract-value-unit costs
+// (367 and 14).
+// TODO: add these to the gas schedule.
+const BCS_PER_VALUE_TRAVERSAL_BASE: InternalGas = InternalGas::new(1101);
+const BCS_PER_VALUE_TRAVERSAL_PER_ABS_VAL_UNIT: InternalGasPerAbstractValueUnit =
+    InternalGasPerAbstractValueUnit::new(42);
 
 pub fn create_option_u64(value: Option<u64>) -> Value {
     Value::struct_(Struct::pack(vec![Value::vector_u64(value)]))
@@ -52,7 +61,23 @@ fn native_to_bytes(
     debug_assert!(ty_args.len() == 1);
     debug_assert!(args.len() == 1);
 
-    let ref_to_val = safely_pop_arg!(args, Reference);
+    let reference_value = safely_pop_arg!(args);
+
+    // Charge for the value traversal before (read_ref's deep copy, later
+    // serialization traversal and drop).
+    if context
+        .get_feature_flags()
+        .is_enabled(FeatureFlag::METER_VALUE_GRAPH_TRAVERSALS)
+    {
+        let size = context.abs_val_size_dereferenced(&reference_value)?;
+        context.charge(
+            BCS_PER_VALUE_TRAVERSAL_BASE + BCS_PER_VALUE_TRAVERSAL_PER_ABS_VAL_UNIT * size,
+        )?;
+    }
+
+    let ref_to_val = reference_value
+        .value_as::<Reference>()
+        .map_err(SafeNativeError::InvariantViolation)?;
     let arg_type = ty_args.pop().unwrap();
 
     let layout = match context.type_to_type_layout(&arg_type) {
@@ -109,7 +134,23 @@ fn native_serialized_size(
 
     context.charge(BCS_SERIALIZED_SIZE_BASE)?;
 
-    let reference = safely_pop_arg!(args, Reference);
+    let reference_value = safely_pop_arg!(args);
+
+    // Charge for the value traversal before (read_ref's deep copy, later
+    // serialization traversal and drop).
+    if context
+        .get_feature_flags()
+        .is_enabled(FeatureFlag::METER_VALUE_GRAPH_TRAVERSALS)
+    {
+        let size = context.abs_val_size_dereferenced(&reference_value)?;
+        context.charge(
+            BCS_PER_VALUE_TRAVERSAL_BASE + BCS_PER_VALUE_TRAVERSAL_PER_ABS_VAL_UNIT * size,
+        )?;
+    }
+
+    let reference = reference_value
+        .value_as::<Reference>()
+        .map_err(SafeNativeError::InvariantViolation)?;
     let ty = ty_args.pop().unwrap();
 
     let serialized_size = match serialized_size_impl(context, reference, &ty) {

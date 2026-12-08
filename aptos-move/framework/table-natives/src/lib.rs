@@ -313,12 +313,18 @@ fn compute_mem_usage(
     if !fix_memory_double_counting || loaded.is_some() {
         gv.view()
             .map(|val| {
-                let (heap_size, val_size) =
-                    abs_val_gas_params.abstract_heap_and_value_size(&val, gas_feature_version)?;
-                Ok::<_, PartialVMError>((
-                    u64::from(heap_size),
-                    (charge_value_traversal && loaded.is_some()).then_some(val_size),
-                ))
+                // The heap accounting is the legacy one and is not changed by the flag.
+                let heap_size = abs_val_gas_params.abstract_heap_size(&val, gas_feature_version)?;
+                // The traversal charge sizes the logical value, the same in every environment.
+                let traversal_size = if charge_value_traversal && loaded.is_some() {
+                    Some(
+                        abs_val_gas_params
+                            .abstract_value_size_for_traversal(&val, gas_feature_version)?,
+                    )
+                } else {
+                    None
+                };
+                Ok::<_, PartialVMError>((u64::from(heap_size), traversal_size))
             })
             .transpose()
     } else {

@@ -70,4 +70,5 @@ mod transaction_context;
 mod type_too_large;
 mod upgrade_compatibility;
 mod vector_numeric_address;
+mod value_graph_metering;
 mod vm;

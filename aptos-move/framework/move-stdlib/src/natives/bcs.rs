@@ -61,7 +61,7 @@ fn native_to_bytes(
         .get_feature_flags()
         .is_enabled(FeatureFlag::METER_VALUE_GRAPH_TRAVERSALS)
     {
-        let size = context.abs_val_size_dereferenced(&reference_value)?;
+        let size = context.abs_val_traversal_size_dereferenced(&reference_value)?;
         context.charge_value_traversal(size)?;
     }
 
@@ -132,7 +132,7 @@ fn native_serialized_size(
         .get_feature_flags()
         .is_enabled(FeatureFlag::METER_VALUE_GRAPH_TRAVERSALS)
     {
-        let size = context.abs_val_size_dereferenced(&reference_value)?;
+        let size = context.abs_val_traversal_size_dereferenced(&reference_value)?;
         context.charge_value_traversal(size)?;
     }
 

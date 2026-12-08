@@ -63,7 +63,7 @@ fn native_from_bytes(
         .get_feature_flags()
         .is_enabled(FeatureFlag::METER_VALUE_GRAPH_TRAVERSALS)
     {
-        let size = context.abs_val_size(&val)?;
+        let size = context.abs_val_traversal_size(&val)?;
         context.charge_value_traversal(size)?;
     }
 

@@ -242,7 +242,7 @@ where
                     .vm_gas_params()
                     .misc
                     .abs_val
-                    .abstract_value_size(val, self.feature_version())?;
+                    .abstract_value_size_for_traversal(val, self.feature_version())?;
                 self.algebra.charge_execution(
                     LOAD_RESOURCE_PER_VALUE_TRAVERSAL_BASE
                         + LOAD_RESOURCE_PER_VALUE_TRAVERSAL_PER_ABS_VAL_UNIT * size,
@@ -692,7 +692,7 @@ mod tests {
         let size = VMGasParameters::initial()
             .misc
             .abs_val
-            .abstract_value_size(&val, LATEST_GAS_FEATURE_VERSION)
+            .abstract_value_size_for_traversal(&val, LATEST_GAS_FEATURE_VERSION)
             .unwrap();
 
         let (execution_off, io_off) = charge_load(false, Some(&val), 808);

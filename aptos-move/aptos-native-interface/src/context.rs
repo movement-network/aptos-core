@@ -126,10 +126,19 @@ impl SafeNativeContext<'_, '_, '_, '_> {
         let amount = if calculate_abs_size && num_bytes.is_some() {
             gv.view()
                 .map(|val| {
-                    let (heap_size, val_size) = self
+                    // The heap debit is the legacy one, exactly what the interpreter debits for
+                    // a load of the same value. The memory tracker later credits the legacy
+                    // heap size when the value is dropped, so any other debit would leak quota
+                    // in the executor that holds delayed fields as IDs. Only the gas charge
+                    // uses the logical traversal size.
+                    let heap_size = self
                         .misc_gas_params
                         .abs_val
-                        .abstract_heap_and_value_size(&val, self.gas_feature_version)?;
+                        .abstract_heap_size(&val, self.gas_feature_version)?;
+                    let val_size = self
+                        .misc_gas_params
+                        .abs_val
+                        .abstract_value_size_for_traversal(&val, self.gas_feature_version)?;
                     Ok::<_, PartialVMError>((u64::from(heap_size), val_size))
                 })
                 .transpose()?
@@ -188,6 +197,24 @@ impl SafeNativeContext<'_, '_, '_, '_> {
         self.misc_gas_params
             .abs_val
             .abstract_value_size_dereferenced(val, self.gas_feature_version)
+    }
+
+    /// Computes the flag-226 traversal size of an owned value. Delayed fields are priced by their
+    /// logical kind, so the size is the same in block execution and in simulation.
+    pub fn abs_val_traversal_size(&self, val: &Value) -> PartialVMResult<AbstractValueSize> {
+        self.misc_gas_params
+            .abs_val
+            .abstract_value_size_for_traversal(val, self.gas_feature_version)
+    }
+
+    /// Computes the flag-226 traversal size of the value behind a reference.
+    pub fn abs_val_traversal_size_dereferenced(
+        &self,
+        val: &Value,
+    ) -> PartialVMResult<AbstractValueSize> {
+        self.misc_gas_params
+            .abs_val
+            .abstract_value_size_dereferenced_for_traversal(val, self.gas_feature_version)
     }
 
     /// Returns the gas parameters that are used to define abstract value sizes.

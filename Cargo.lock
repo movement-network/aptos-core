@@ -1953,6 +1953,7 @@ version = "0.1.0"
 dependencies = [
  "aptos-gas-algebra",
  "aptos-global-constants",
+ "move-binary-format",
  "move-core-types",
  "move-vm-types",
  "paste",

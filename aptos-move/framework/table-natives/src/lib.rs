@@ -401,6 +401,35 @@ fn native_new_table_handle(
     Ok(smallvec![Value::address(handle)])
 }
 
+/// Under flag 226, charges the traversal of the owned key, once per attempted key
+/// serialization. It is independent of the cache, of a missing key and of a duplicate key.
+///
+/// The charge comes after the operation's base charge and after the table handle and the key and
+/// value layouts are resolved, immediately before the key is serialized, so an operation that
+/// cannot even build its layouts pays nothing for a key it never serializes. The table is
+/// resolved in a scope of its own because the extension borrow cannot be held across a gas
+/// charge; the caller's later lookup finds the entry that this one created.
+fn charge_key_traversal(
+    context: &mut SafeNativeContext,
+    handle: TableHandle,
+    ty_args: &[Type],
+    key: &Value,
+) -> SafeNativeResult<()> {
+    if context
+        .get_feature_flags()
+        .is_enabled(FeatureFlag::METER_VALUE_GRAPH_TRAVERSALS)
+    {
+        {
+            let table_context = context.extensions().get::<NativeTableContext>();
+            let mut table_data = table_context.table_data.borrow_mut();
+            table_data.get_or_create_table(context, handle, &ty_args[0], &ty_args[2])?;
+        }
+        let size = context.abs_val_traversal_size(key)?;
+        context.charge_value_traversal(size)?;
+    }
+    Ok(())
+}
+
 fn native_add_box(
     context: &mut SafeNativeContext,
     ty_args: Vec<Type>,
@@ -416,13 +445,14 @@ fn native_add_box(
         .get_feature_flags()
         .is_enabled(FeatureFlag::METER_VALUE_GRAPH_TRAVERSALS);
 
-    let function_value_extension = context.function_value_extension();
-    let table_context = context.extensions().get::<NativeTableContext>();
-    let mut table_data = table_context.table_data.borrow_mut();
-
     let val = args.pop_back().unwrap();
     let key = args.pop_back().unwrap();
     let handle = get_table_handle(&safely_pop_arg!(args, StructRef))?;
+    charge_key_traversal(context, handle, &ty_args, &key)?;
+
+    let function_value_extension = context.function_value_extension();
+    let table_context = context.extensions().get::<NativeTableContext>();
+    let mut table_data = table_context.table_data.borrow_mut();
 
     let table = table_data.get_or_create_table(context, handle, &ty_args[0], &ty_args[2])?;
 
@@ -470,12 +500,13 @@ fn native_borrow_box(
         .get_feature_flags()
         .is_enabled(FeatureFlag::METER_VALUE_GRAPH_TRAVERSALS);
 
+    let key = args.pop_back().unwrap();
+    let handle = get_table_handle(&safely_pop_arg!(args, StructRef))?;
+    charge_key_traversal(context, handle, &ty_args, &key)?;
+
     let function_value_extension = context.function_value_extension();
     let table_context = context.extensions().get::<NativeTableContext>();
     let mut table_data = table_context.table_data.borrow_mut();
-
-    let key = args.pop_back().unwrap();
-    let handle = get_table_handle(&safely_pop_arg!(args, StructRef))?;
 
     let table = table_data.get_or_create_table(context, handle, &ty_args[0], &ty_args[2])?;
 
@@ -524,12 +555,13 @@ fn native_contains_box(
         .get_feature_flags()
         .is_enabled(FeatureFlag::METER_VALUE_GRAPH_TRAVERSALS);
 
+    let key = args.pop_back().unwrap();
+    let handle = get_table_handle(&safely_pop_arg!(args, StructRef))?;
+    charge_key_traversal(context, handle, &ty_args, &key)?;
+
     let function_value_extension = context.function_value_extension();
     let table_context = context.extensions().get::<NativeTableContext>();
     let mut table_data = table_context.table_data.borrow_mut();
-
-    let key = args.pop_back().unwrap();
-    let handle = get_table_handle(&safely_pop_arg!(args, StructRef))?;
 
     let table = table_data.get_or_create_table(context, handle, &ty_args[0], &ty_args[2])?;
 
@@ -572,12 +604,13 @@ fn native_remove_box(
         .get_feature_flags()
         .is_enabled(FeatureFlag::METER_VALUE_GRAPH_TRAVERSALS);
 
+    let key = args.pop_back().unwrap();
+    let handle = get_table_handle(&safely_pop_arg!(args, StructRef))?;
+    charge_key_traversal(context, handle, &ty_args, &key)?;
+
     let function_value_extension = context.function_value_extension();
     let table_context = context.extensions().get::<NativeTableContext>();
     let mut table_data = table_context.table_data.borrow_mut();
-
-    let key = args.pop_back().unwrap();
-    let handle = get_table_handle(&safely_pop_arg!(args, StructRef))?;
 
     let table = table_data.get_or_create_table(context, handle, &ty_args[0], &ty_args[2])?;
 

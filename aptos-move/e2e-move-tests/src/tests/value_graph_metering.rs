@@ -278,6 +278,7 @@ fn new_harness() -> (MoveHarness, Account) {
     let acc = h.new_account_at(AccountAddress::from_hex_literal("0xcafe").unwrap());
     let mut builder = PackageBuilder::new("P");
     builder.add_source("dtest", TEST_SOURCE);
+    builder.add_source("ktest", KEY_SOURCE);
     for dep in ["aptos-framework", "aptos-stdlib", "move-stdlib"] {
         let name = match dep {
             "aptos-framework" => "AptosFramework",
@@ -600,9 +601,8 @@ fn test_derived_string_traversal_is_equal_in_block_and_plain_execution() {
     }
 }
 
-/// What a table operation adds for its `u64` key under flag 226. None until the key charge
-/// exists.
-const TABLE_KEY_CHARGE: u64 = 0;
+/// What a table operation adds for its `u64` key under flag 226: the traversal of one `u64`.
+const TABLE_KEY_CHARGE: u64 = 1101 + 42 * 40;
 
 /// `bcs::serialized_size` of a derived string, local and stored.
 #[test]
@@ -745,6 +745,303 @@ fn test_numeric_delayed_fields_traversal_is_equal_in_block_and_plain_execution()
         m.plain_on -= base;
         assert_equal_everywhere(name, &m, traversal_charge(units));
     }
+}
+
+const KEY_SOURCE: &str = r#"
+module 0xcafe::ktest {
+    use aptos_std::table::{Self, Table};
+
+    // The two keys serialize to the same eight bytes; `K2` has one more struct around them.
+    struct K1 has copy, drop, store { x: u64 }
+    struct K2 has copy, drop, store { k: K1 }
+
+    struct T0 has key { t: Table<u64, u64> }
+    struct T1 has key { t: Table<K1, u64> }
+    struct T2 has key { t: Table<K2, u64> }
+
+    public entry fun init(s: &signer) {
+        let t0 = table::new<u64, u64>();
+        table::add(&mut t0, 1, 10);
+        move_to(s, T0 { t: t0 });
+        let t1 = table::new<K1, u64>();
+        table::add(&mut t1, K1 { x: 1 }, 10);
+        move_to(s, T1 { t: t1 });
+        let t2 = table::new<K2, u64>();
+        table::add(&mut t2, K2 { k: K1 { x: 1 } }, 10);
+        move_to(s, T2 { t: t2 });
+    }
+
+    // The control: the same resource loads as every operation below, and nothing else.
+    public entry fun touch(a: address) acquires T0, T1, T2 {
+        let _a = borrow_global_mut<T0>(a);
+        let _b = borrow_global_mut<T1>(a);
+        let _c = borrow_global_mut<T2>(a);
+    }
+
+    // Operations on the u64-, K1- and K2-keyed table; `n` selects the key (1 is present).
+    public entry fun add0(a: address, n: u64) acquires T0, T1, T2 {
+        let _b = borrow_global_mut<T1>(a); let _c = borrow_global_mut<T2>(a);
+        table::add(&mut borrow_global_mut<T0>(a).t, n, 5);
+    }
+    public entry fun add1(a: address, n: u64) acquires T0, T1, T2 {
+        let _b = borrow_global_mut<T0>(a); let _c = borrow_global_mut<T2>(a);
+        table::add(&mut borrow_global_mut<T1>(a).t, K1 { x: n }, 5);
+    }
+    public entry fun add2(a: address, n: u64) acquires T0, T1, T2 {
+        let _b = borrow_global_mut<T0>(a); let _c = borrow_global_mut<T1>(a);
+        table::add(&mut borrow_global_mut<T2>(a).t, K2 { k: K1 { x: n } }, 5);
+    }
+
+    public entry fun borrow0(a: address, n: u64) acquires T0, T1, T2 {
+        let _b = borrow_global_mut<T1>(a); let _c = borrow_global_mut<T2>(a);
+        let _v = *table::borrow(&borrow_global<T0>(a).t, n);
+    }
+    public entry fun borrow1(a: address, n: u64) acquires T0, T1, T2 {
+        let _b = borrow_global_mut<T0>(a); let _c = borrow_global_mut<T2>(a);
+        let _v = *table::borrow(&borrow_global<T1>(a).t, K1 { x: n });
+    }
+    public entry fun borrow2(a: address, n: u64) acquires T0, T1, T2 {
+        let _b = borrow_global_mut<T0>(a); let _c = borrow_global_mut<T1>(a);
+        let _v = *table::borrow(&borrow_global<T2>(a).t, K2 { k: K1 { x: n } });
+    }
+
+    public entry fun borrow_mut1(a: address, n: u64) acquires T0, T1, T2 {
+        let _b = borrow_global_mut<T0>(a); let _c = borrow_global_mut<T2>(a);
+        *table::borrow_mut(&mut borrow_global_mut<T1>(a).t, K1 { x: n }) = 7;
+    }
+    public entry fun borrow_mut2(a: address, n: u64) acquires T0, T1, T2 {
+        let _b = borrow_global_mut<T0>(a); let _c = borrow_global_mut<T1>(a);
+        *table::borrow_mut(&mut borrow_global_mut<T2>(a).t, K2 { k: K1 { x: n } }) = 7;
+    }
+
+    public entry fun contains1(a: address, n: u64) acquires T0, T1, T2 {
+        let _b = borrow_global_mut<T0>(a); let _c = borrow_global_mut<T2>(a);
+        let _v = table::contains(&borrow_global<T1>(a).t, K1 { x: n });
+    }
+    public entry fun contains2(a: address, n: u64) acquires T0, T1, T2 {
+        let _b = borrow_global_mut<T0>(a); let _c = borrow_global_mut<T1>(a);
+        let _v = table::contains(&borrow_global<T2>(a).t, K2 { k: K1 { x: n } });
+    }
+
+    public entry fun remove1(a: address, n: u64) acquires T0, T1, T2 {
+        let _b = borrow_global_mut<T0>(a); let _c = borrow_global_mut<T2>(a);
+        let _v = table::remove(&mut borrow_global_mut<T1>(a).t, K1 { x: n });
+    }
+    public entry fun remove2(a: address, n: u64) acquires T0, T1, T2 {
+        let _b = borrow_global_mut<T0>(a); let _c = borrow_global_mut<T1>(a);
+        let _v = table::remove(&mut borrow_global_mut<T2>(a).t, K2 { k: K1 { x: n } });
+    }
+
+    // A table whose value type has a short type tag but 2^10 leaves in its layout, which is
+    // over the layout size limit: the first operation cannot build its layouts.
+    struct P<T> has store, copy, drop { a: T, b: T }
+    struct BigT has key { t: Table<u64, P<P<P<P<P<P<P<P<P<P<u64>>>>>>>>>>> }
+    fun mk<T: copy + drop + store>(t: T): P<T> { P { a: copy t, b: t } }
+
+    public entry fun init_big(s: &signer) {
+        move_to(s, BigT { t: table::new<u64, P<P<P<P<P<P<P<P<P<P<u64>>>>>>>>>>>() });
+    }
+    public entry fun big_touch(a: address) acquires BigT {
+        let _b = borrow_global_mut<BigT>(a);
+    }
+    public entry fun big_add(a: address) acquires BigT {
+        table::add(&mut borrow_global_mut<BigT>(a).t, 1, mk(mk(mk(mk(mk(mk(mk(mk(mk(mk(0u64)))))))))));
+    }
+    public entry fun big_borrow(a: address) acquires BigT {
+        let _v = table::borrow(&borrow_global<BigT>(a).t, 1);
+    }
+    public entry fun big_contains(a: address) acquires BigT {
+        let _v = table::contains(&borrow_global<BigT>(a).t, 1);
+    }
+    public entry fun big_remove(a: address) acquires BigT {
+        let _v = table::remove(&mut borrow_global_mut<BigT>(a).t, 1);
+    }
+
+    // The same key twice in one transaction: the second access loads no value, and its key is
+    // serialized, and charged, again.
+    public entry fun borrow_twice1(a: address, n: u64) acquires T0, T1, T2 {
+        let _b = borrow_global_mut<T0>(a); let _c = borrow_global_mut<T2>(a);
+        let t = &borrow_global<T1>(a).t;
+        let _v = *table::borrow(t, K1 { x: n });
+        let _w = *table::borrow(t, K1 { x: n });
+    }
+    public entry fun borrow_twice2(a: address, n: u64) acquires T0, T1, T2 {
+        let _b = borrow_global_mut<T0>(a); let _c = borrow_global_mut<T1>(a);
+        let t = &borrow_global<T2>(a).t;
+        let _v = *table::borrow(t, K2 { k: K1 { x: n } });
+        let _w = *table::borrow(t, K2 { k: K1 { x: n } });
+    }
+}
+"#;
+
+/// Gas of one call that may abort, through both executors: the same status in both, the gas
+/// of each. A failed call that stays in the block still pays for what it ran.
+fn exec_gas_any(h: &MoveHarness, txn: &SignedTransaction) -> (u64, u64, String) {
+    let outputs = h.executor.execute_block(vec![txn.clone()]).unwrap();
+    let block_status = format!("{:?}", outputs[0].status());
+    let block = outputs[0]
+        .try_extract_fee_statement()
+        .unwrap()
+        .unwrap()
+        .execution_gas_used();
+    let (output, _) = h
+        .executor
+        .execute_transaction_with_gas_profiler(txn.clone())
+        .unwrap();
+    let plain_status = format!("{:?}", output.status());
+    assert_eq!(block_status, plain_status);
+    let plain = output
+        .try_extract_fee_statement()
+        .unwrap()
+        .unwrap()
+        .execution_gas_used();
+    (block, plain, block_status)
+}
+
+/// Flag on minus flag off for one call, asserting both executors agree.
+fn key_delta(h: &mut MoveHarness, acc: &Account, name: &str, args: Vec<Vec<u8>>) -> (u64, String) {
+    let txn = signed_entry_in(h, acc, "ktest", name, args);
+    set_metering(h, false);
+    let (block_off, plain_off, status_off) = exec_gas_any(h, &txn);
+    set_metering(h, true);
+    let (block_on, plain_on, status_on) = exec_gas_any(h, &txn);
+    set_metering(h, false);
+    assert_eq!(status_off, status_on, "{name}");
+    assert_eq!(block_off, plain_off, "{name}");
+    assert_eq!(block_on, plain_on, "{name}");
+    println!("{name}: status={status_on} delta={}", plain_on - plain_off);
+    (plain_on - plain_off, status_on)
+}
+
+/// Every table native that serializes a key pays the traversal of that key once under flag
+/// 226: once the table handle and the layouts are resolved and immediately before the key is
+/// serialized, whether the key is cached or not, present or absent, a duplicate or fresh. Keys of equal serialized length that differ in
+/// shape pay differently. A value is charged only when it is actually loaded.
+#[test]
+fn test_table_key_traversal() {
+    let prices = Prices::new();
+    // A `Box<u64>`: one struct and a u64. The keys: u64; K1 { x }; K2 { k: K1 { x } }.
+    let value = traversal_charge(prices.struct_() + prices.u64_());
+    let key = |depth: u64| traversal_charge(depth * prices.struct_() + prices.u64_());
+    let (mut h, _) = new_harness();
+    let acc = h.new_account_at(AccountAddress::from_hex_literal("0xbeef").unwrap());
+    assert_success!(h.run_entry_function(&acc, ktest("init"), vec![], vec![]));
+    exact_gas(&mut h);
+    let a = arg(acc.address());
+
+    // Every operation loads the same three resources, which flag 226 charges too. `touch` is
+    // those loads and nothing else, so what an operation adds over it is the table charge.
+    let (touch, _) = key_delta(&mut h, &acc, "touch", vec![a.clone()]);
+    assert!(touch > 0);
+    let delta = |h: &mut MoveHarness, name: &str, n: u64| {
+        let (d, status) = key_delta(h, &acc, name, vec![a.clone(), arg(n)]);
+        (d - touch, status)
+    };
+
+    // Fresh key: the key, no value (nothing is loaded for an absent entry).
+    let (d, st) = delta(&mut h, "add0", 2);
+    assert_eq!((d, st.contains("Success")), (key(0), true));
+    let (d, _) = delta(&mut h, "add1", 2);
+    assert_eq!(d, key(1));
+    let (d, _) = delta(&mut h, "add2", 2);
+    assert_eq!(d, key(2));
+    // Same serialized length, different shape, different charge.
+    assert!(key(2) > key(1) && key(1) > key(0));
+
+    // Duplicate add: the key and the loaded value, then the abort.
+    let (d, st) = delta(&mut h, "add1", 1);
+    assert!(
+        st.contains("ALREADY_EXISTS") || st.contains("Abort"),
+        "{st}"
+    );
+    assert_eq!(d, key(1) + value);
+
+    // Present key, cold: key and value, for borrow, borrow_mut, contains and remove.
+    let (d, _) = delta(&mut h, "borrow0", 1);
+    assert_eq!(d, key(0) + value);
+    for (name, depth) in [
+        ("borrow1", 1),
+        ("borrow2", 2),
+        ("borrow_mut1", 1),
+        ("borrow_mut2", 2),
+        ("contains1", 1),
+        ("contains2", 2),
+        ("remove1", 1),
+        ("remove2", 2),
+    ] {
+        let (d, _) = delta(&mut h, name, 1);
+        assert_eq!(d, key(depth) + value, "{name}");
+    }
+
+    // Absent key: the key, no value, and for borrow and remove the abort that follows.
+    for (name, depth) in [("contains1", 1), ("contains2", 2)] {
+        let (d, _) = delta(&mut h, name, 9);
+        assert_eq!(d, key(depth), "{name} absent");
+    }
+    for (name, depth) in [
+        ("borrow1", 1),
+        ("remove1", 1),
+        ("borrow2", 2),
+        ("remove2", 2),
+    ] {
+        let (d, st) = delta(&mut h, name, 9);
+        assert!(!st.contains("Success"), "{name} absent: {st}");
+        assert_eq!(d, key(depth), "{name} absent");
+    }
+
+    // The same key twice: the value is loaded once, the key is paid each time.
+    for (name, depth) in [("borrow_twice1", 1), ("borrow_twice2", 2)] {
+        let (d, _) = delta(&mut h, name, 1);
+        assert_eq!(d, 2 * key(depth) + value, "{name}");
+    }
+}
+
+/// A table operation that fails while building its table's layouts never serializes its key,
+/// so it pays no key charge: what it adds under the flag is exactly what loading the resource
+/// that holds the table adds. Measured in block execution only: the plain gas profiler cannot
+/// account for a native that fails after it charged and panics on these calls.
+#[test]
+fn test_table_key_is_not_charged_when_the_layout_cannot_be_built() {
+    let (mut h, _) = new_harness();
+    let acc = h.new_account_at(AccountAddress::from_hex_literal("0xbeef").unwrap());
+    assert_success!(h.run_entry_function(&acc, ktest("init_big"), vec![], vec![]));
+    exact_gas(&mut h);
+    let a = vec![arg(acc.address())];
+    let mut block_delta = |name: &str| {
+        let txn = signed_entry_in(&mut h, &acc, "ktest", name, a.clone());
+        set_metering(&mut h, false);
+        let off = h
+            .executor
+            .execute_block(vec![txn.clone()])
+            .unwrap()
+            .remove(0);
+        set_metering(&mut h, true);
+        let on = h.executor.execute_block(vec![txn]).unwrap().remove(0);
+        set_metering(&mut h, false);
+        let gas = |o: &aptos_types::transaction::TransactionOutput| {
+            o.try_extract_fee_statement()
+                .unwrap()
+                .unwrap()
+                .execution_gas_used()
+        };
+        assert_eq!(off.status(), on.status(), "{name}");
+        (gas(&on) - gas(&off), format!("{:?}", on.status()))
+    };
+    let (touch, status) = block_delta("big_touch");
+    assert!(status.contains("Success"), "{status}");
+    for name in ["big_add", "big_borrow", "big_contains", "big_remove"] {
+        let (delta, status) = block_delta(name);
+        assert!(!status.contains("Success"), "{name}: {status}");
+        assert!(status.contains("TOO_MANY_TYPE_NODES"), "{name}: {status}");
+        assert_eq!(
+            delta, touch,
+            "{name}: a key that is not serialized is not charged"
+        );
+    }
+}
+
+fn ktest(name: &str) -> MemberId {
+    MemberId::from_str(&format!("0xcafe::ktest::{name}")).unwrap()
 }
 
 /// `vector<u16>`, `vector<u32>` and `vector<u256>` are priced at their packed rates by both

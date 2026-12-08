@@ -3,6 +3,7 @@
 
 use crate::{assert_success, tests::common, MoveHarness};
 use aptos_framework::BuildOptions;
+use aptos_gas_schedule::{AbstractValueSizeGasParameters, InitialGasSchedule};
 use aptos_language_e2e_tests::account::Account;
 use aptos_package_builder::PackageBuilder;
 use aptos_types::{
@@ -536,6 +537,12 @@ fn test_deserialize_value_node_metering_off_keeps_gas() {
     }
 }
 
+/// What a table native adds under flag 226 for the traversal of a `u64` key: the base plus
+/// 42 per abstract value unit.
+fn u64_key_charge() -> u64 {
+    1101 + 42 * u64::from(AbstractValueSizeGasParameters::initial().u64)
+}
+
 fn u64_arg(v: u64) -> Vec<u8> {
     bcs::to_bytes(&v).unwrap()
 }
@@ -640,7 +647,18 @@ fn test_table_load_value_node_metering_charges_once() {
     let mut h = MoveHarness::new();
     let acc = setup_charged_once(&mut h, M);
     let args = vec![bcs::to_bytes(acc.address()).unwrap(), u64_arg(M)];
-    assert_charged_once(&mut h, &acc, "load_table", "load_table_twice", args);
+    let delta_once = metering_delta(&mut h, &acc, "load_table", args.clone(), args.clone());
+    let delta_twice = metering_delta(&mut h, &acc, "load_table_twice", args.clone(), args);
+    println!("load_table delta={delta_once}  load_table_twice delta={delta_twice}");
+    assert!(delta_once > 0, "the flag must charge the first load");
+    // The second borrow of a key loads nothing, so it pays no value traversal. It does
+    // serialize the key again, and every attempted key serialization pays the key's own
+    // traversal.
+    assert_eq!(
+        delta_twice,
+        delta_once + M * u64_key_charge(),
+        "a cached value must not be charged again, but its key is"
+    );
 }
 
 /// `object::exists_at` on a resource that is not there has nothing to walk, so the flag
@@ -658,7 +676,7 @@ fn test_object_exists_at_missing_resource_not_metered() {
 }
 
 /// With the flag on, every table native that loads an existing entry pays for it, the
-/// same amount each, and `add` on a fresh key, which loads nothing, pays nothing.
+/// same amount each, and `add` on a fresh key, which loads nothing, pays only for its key.
 /// `touch_table` borrows the `BigTable` resource like all of them and nothing else, so
 /// its delta is the baseline.
 #[test]
@@ -703,5 +721,10 @@ fn test_table_ops_value_node_metering() {
         "contains must pay like borrow"
     );
     assert_eq!(delta_remove, delta_borrow, "remove must pay like borrow");
-    assert_eq!(delta_add, delta_touch, "add on a fresh key must not pay");
+    // A fresh add loads nothing, so it pays only for its K keys.
+    assert_eq!(
+        delta_add,
+        delta_touch + K * u64_key_charge(),
+        "add on a fresh key must pay for its key and not for a value"
+    );
 }

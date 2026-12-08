@@ -27,7 +27,7 @@ use aptos_types::{
 };
 use move_core_types::{
     identifier::Identifier,
-    language_storage::{ModuleId, TypeTag},
+    language_storage::{ModuleId, StructTag, TypeTag},
 };
 use poem_openapi::types::ParseFromJSON;
 use rand::{distributions::Alphanumeric, thread_rng, Rng};
@@ -283,6 +283,116 @@ async fn test_post_bcs_batch_transactions_too_many() {
     // Verify the error message
     let response_message = response["message"].as_str().unwrap();
     assert!(response_message.contains("Submitted too many transactions: 3, while limit is 2"),);
+}
+
+/// Signs a call to an entry function named "transfer::what::what", which single submit
+/// rejects (test_get_txn_execute_failed_by_entry_function_invalid_module_name).
+/// Identifier::new checks the name but deserializing does not.
+fn sign_invalid_entry_function_name(
+    context: &TestContext,
+    account: &LocalAccount,
+) -> SignedTransaction {
+    let func: Identifier = serde_json::from_value(json!("transfer::what::what")).unwrap();
+    account.sign_with_transaction_builder(
+        context
+            .transaction_factory()
+            .entry_function(EntryFunction::new(
+                ModuleId::new(AccountAddress::ONE, Identifier::new("coin").unwrap()),
+                func,
+                vec![],
+                vec![],
+            ))
+            .expiration_timestamp_secs(u64::MAX),
+    )
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_post_bcs_batch_transactions_too_many_before_validation() {
+    let mut node_config = NodeConfig::default();
+    node_config.api.max_submit_transaction_batch_size = 1;
+    let mut context = new_test_context_with_config(current_function_name!(), node_config);
+    let account = context.gen_account();
+    let invalid_txn = sign_invalid_entry_function_name(&context, &account);
+
+    // The size check must come before the payload checks.
+    let body = bcs::to_bytes(&vec![invalid_txn.clone(), invalid_txn]).unwrap();
+    let response = context
+        .expect_status_code(400)
+        .post_bcs_txn("/transactions/batch", body)
+        .await;
+    let response_message = response["message"].as_str().unwrap();
+    assert!(
+        response_message.contains("Submitted too many transactions: 2, while limit is 1"),
+        "{response_message}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_post_bcs_batch_rejects_invalid_entry_function_name() {
+    let mut context = new_test_context(current_function_name!());
+    let account = context.gen_account();
+    let valid_txn = context.create_user_account(&account).await;
+
+    let invalid_txn = sign_invalid_entry_function_name(&context, &account);
+    let resp = context
+        .expect_status_code(400)
+        .post_bcs_txn("/transactions", bcs::to_bytes(&invalid_txn).unwrap())
+        .await;
+    let message = resp["message"].as_str().unwrap().to_owned();
+    assert!(message.contains("Transaction entry function name invalid"));
+
+    // A batch that contains it must be rejected the same way.
+    let body = bcs::to_bytes(&vec![valid_txn, invalid_txn]).unwrap();
+    let resp = context
+        .expect_status_code(400)
+        .post_bcs_txn("/transactions/batch", body)
+        .await;
+    assert_eq!(resp["message"].as_str().unwrap(), message);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_post_bcs_batch_rejects_transaction_over_depth_limit() {
+    let mut context = new_test_context(current_function_name!());
+    let account = context.gen_account();
+    let valid_txn = context.create_user_account(&account).await;
+
+    // Each nested struct type arg costs two BCS levels (TypeTag and StructTag), so six
+    // of them pass the 16-level limit while staying within TypeTag's own cap of 8.
+    let mut ty_arg = TypeTag::U8;
+    for _ in 0..6 {
+        ty_arg = TypeTag::Struct(Box::new(StructTag {
+            address: AccountAddress::ONE,
+            module: Identifier::new("option").unwrap(),
+            name: Identifier::new("Option").unwrap(),
+            type_args: vec![ty_arg],
+        }));
+    }
+    let deep_txn = account.sign_with_transaction_builder(
+        context
+            .transaction_factory()
+            .entry_function(EntryFunction::new(
+                ModuleId::new(AccountAddress::ONE, Identifier::new("coin").unwrap()),
+                Identifier::new("transfer").unwrap(),
+                vec![ty_arg],
+                vec![],
+            ))
+            .expiration_timestamp_secs(u64::MAX),
+    );
+    let resp = context
+        .expect_status_code(400)
+        .post_bcs_txn("/transactions", bcs::to_bytes(&deep_txn).unwrap())
+        .await;
+    let message = resp["message"].as_str().unwrap().to_owned();
+    assert!(message.contains("Failed to deserialize input into SignedTransaction"));
+
+    // The batch's Vec adds no depth, so the batch fails decoding with the same message.
+    // (Without the limit, the type-arg check would reject it with a different message.)
+    let body = bcs::to_bytes(&vec![valid_txn, deep_txn]).unwrap();
+    let resp = context
+        .expect_status_code(400)
+        .post_bcs_txn("/transactions/batch", body)
+        .await;
+    assert_eq!(resp["message"].as_str().unwrap(), message);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

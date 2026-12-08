@@ -761,10 +761,33 @@ impl AbstractValueSizeGasParameters {
     }
 
     pub fn abstract_packed_size(&self, val: impl ValueView) -> PartialVMResult<AbstractValueSize> {
+        self.abstract_packed_size_impl(val, false)
+    }
+
+    /// Like [`Self::abstract_packed_size`], except that a delayed-field ID is priced as the
+    /// whole-value walk prices it (`u64`), not as a packed `u64`.
+    ///
+    /// Used by the vector hooks of the memory tracker under `METER_VALUE_GRAPH_TRAVERSALS`, so
+    /// that an ID occupying a vector slot is debited and credited at the same price in
+    /// incremental accounting (pack, push, pop, unpack) as in the whole-value walks that
+    /// charge a resource load and release a dropped value.
+    pub fn abstract_packed_size_delayed_as_slot(
+        &self,
+        val: impl ValueView,
+    ) -> PartialVMResult<AbstractValueSize> {
+        self.abstract_packed_size_impl(val, true)
+    }
+
+    fn abstract_packed_size_impl(
+        &self,
+        val: impl ValueView,
+        delayed_as_slot: bool,
+    ) -> PartialVMResult<AbstractValueSize> {
         struct Visitor<'a> {
             params: &'a AbstractValueSizeGasParameters,
             res: Option<AbstractValueSize>,
             max_value_nest_depth: Option<u64>,
+            delayed_as_slot: bool,
         }
 
         impl Visitor<'_> {
@@ -775,7 +798,13 @@ impl AbstractValueSizeGasParameters {
             #[inline]
             fn visit_delayed(&mut self, depth: u64, _val: DelayedFieldID) -> PartialVMResult<()> {
                 self.check_depth(depth)?;
-                self.res = Some(self.params.per_u64_packed * NumArgs::from(1));
+                self.res = Some(
+                    if self.delayed_as_slot {
+                        self.params.u64
+                    } else {
+                        self.params.per_u64_packed * NumArgs::from(1)
+                    },
+                );
                 Ok(())
             }
 
@@ -924,6 +953,7 @@ impl AbstractValueSizeGasParameters {
             params: self,
             res: None,
             max_value_nest_depth: Some(DEFAULT_MAX_VM_VALUE_NESTED_DEPTH),
+            delayed_as_slot,
         };
         val.visit(&mut visitor)?;
         visitor.res.ok_or_else(|| {
@@ -1372,6 +1402,31 @@ mod tests {
             }
             let field = sref.borrow_field(0).unwrap();
             assert_eq!(deref(&p, &field), want, "levels {levels}");
+        }
+    }
+
+    #[test]
+    fn a_delayed_field_in_a_vector_slot_is_sized_like_the_whole_walk_prices_it() {
+        let p = params();
+        let packed = |v: &Value| u64::from(p.abstract_packed_size(v).unwrap());
+        let slot = |v: &Value| u64::from(p.abstract_packed_size_delayed_as_slot(v).unwrap());
+        // The ID differs: 8 packed, 40 as a slot, the price of the whole walk of a vector.
+        let walk = u64::from(p.abstract_value_size(&id(22), V).unwrap());
+        assert_eq!(walk, u64::from(p.u64));
+        assert_eq!(packed(&id(22)), packed(&Value::u64(1)));
+        assert_ne!(packed(&id(22)), walk);
+        assert_eq!(slot(&id(22)), walk);
+        // Every other value keeps its packed size.
+        for v in [
+            Value::u8(1),
+            Value::u64(1),
+            Value::u128(1),
+            Value::bool(true),
+            Value::vector_u8(vec![1, 2]),
+            plain_derived(3, 22),
+            Value::struct_(Struct::pack(vec![Value::u64(1)])),
+        ] {
+            assert_eq!(slot(&v), packed(&v));
         }
     }
 }

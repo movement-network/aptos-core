@@ -577,6 +577,11 @@ where
     }
 
     #[inline]
+    fn meters_value_graph_traversals(&self) -> bool {
+        self.meter_value_nodes_on_deserialize
+    }
+
+    #[inline]
     fn algebra_mut(&mut self) -> &mut Self::Algebra {
         &mut self.algebra
     }

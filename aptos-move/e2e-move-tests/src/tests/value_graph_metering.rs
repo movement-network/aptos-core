@@ -236,6 +236,88 @@ module 0xcafe::dtest {
     public entry fun size_stored(addr: address, expected: u64) acquires Ds {
         assert!(bcs::serialized_size(&borrow_global<Ds>(addr).s) == expected, 4);
     }
+
+    // A general vector with derived strings directly in its slots: in block execution each slot
+    // is a delayed-field ID.
+    struct DsVec has key { v: vector<DerivedStringSnapshot> }
+
+    public entry fun init_dsvec(s: &signer, k: u64) {
+        let v = vector::empty<DerivedStringSnapshot>();
+        let i = 0;
+        while (i < k) { vector::push_back(&mut v, make(0, 3, 0)); i = i + 1; };
+        move_to(s, DsVec { v });
+    }
+
+    // The common allocation after the vector has been consumed: it must fit in whatever quota
+    // the consumption left.
+    fun common_allocation(): vector<u8> { bytes(6000) }
+
+    // Pops every element of the stored vector through a mutable borrow (a cold load by the
+    // interpreter), drops each, then allocates.
+    public entry fun consume_borrow(a: address) acquires DsVec {
+        let r = borrow_global_mut<DsVec>(a);
+        while (!vector::is_empty(&r.v)) { let _e = vector::pop_back(&mut r.v); };
+        let _w = common_allocation();
+    }
+
+    // The same with `move_from` (a cold load by the interpreter).
+    public entry fun consume_from(a: address) acquires DsVec {
+        let DsVec { v } = move_from<DsVec>(a);
+        while (!vector::is_empty(&v)) { let _e = vector::pop_back(&mut v); };
+        vector::destroy_empty(v);
+        let _w = common_allocation();
+    }
+
+    // The same vector, held by an object (`exists_at` needs one) whose address `ObjAddr` keeps.
+    public entry fun init_dsvec_obj(s: &signer, k: u64) {
+        let cref = object::create_object(signer::address_of(s));
+        let v = vector::empty<DerivedStringSnapshot>();
+        let i = 0;
+        while (i < k) { vector::push_back(&mut v, make(0, 3, 0)); i = i + 1; };
+        move_to(&object::generate_signer(&cref), DsVec { v });
+        move_to(s, ObjAddr { a: object::address_from_constructor_ref(&cref) });
+    }
+
+    // The same consumption, with `exists_at` first, which loads the resource through the native.
+    public entry fun consume_exists(a: address) acquires DsVec, ObjAddr {
+        let o = borrow_global<ObjAddr>(a).a;
+        assert!(object::object_exists<DsVec>(o), 1);
+        let DsVec { v } = move_from<DsVec>(o);
+        while (!vector::is_empty(&v)) { let _e = vector::pop_back(&mut v); };
+        vector::destroy_empty(v);
+        let _w = common_allocation();
+    }
+
+    // The control for `consume_exists`: the same loads, without the `exists_at` native.
+    public entry fun consume_object(a: address) acquires DsVec, ObjAddr {
+        let o = borrow_global<ObjAddr>(a).a;
+        assert!(object::is_object(o), 3);
+        let DsVec { v } = move_from<DsVec>(o);
+        while (!vector::is_empty(&v)) { let _e = vector::pop_back(&mut v); };
+        vector::destroy_empty(v);
+        let _w = common_allocation();
+    }
+
+    // Derived strings created in the transaction and pushed into a vector that is then dropped
+    // whole, by a callee, before the common allocation.
+    fun fill_and_drop(k: u64) {
+        let v = vector::empty<DerivedStringSnapshot>();
+        let i = 0;
+        while (i < k) { vector::push_back(&mut v, make(0, 3, 0)); i = i + 1; };
+    }
+    public entry fun push_drop_local(k: u64) {
+        fill_and_drop(k);
+        let _w = common_allocation();
+    }
+
+    // The same, packed by a vector literal.
+    fun pack_and_drop() {
+        let _v = vector[make(0, 3, 0), make(0, 3, 0), make(0, 3, 0), make(0, 3, 0)];
+    }
+    public entry fun pack_drop_local() {
+        pack_and_drop();
+        let _w = common_allocation();
+    }
 }
 "#;
 
@@ -1197,4 +1279,118 @@ fn test_exists_at_move_from_cycle_does_not_leak_quota() {
     let plain = min_quota(&mut h, &ds_cycle, true);
     println!("cycle_ds: block {block} plain {plain}");
     assert!(block <= plain);
+}
+
+/// A resource holding a `vector<DerivedStringSnapshot>` is loaded cold, consumed element by
+/// element and dropped, and then a common allocation is made. In block execution each element
+/// is a delayed-field ID, in plain execution a struct; the quota that the whole sequence needs
+/// must not be larger in block execution than in plain execution, for either route that loads
+/// the resource (an interpreter load, and `exists_at` first).
+///
+/// Before the vector hooks of the memory tracker sized an ID like the whole-value walks do,
+/// block execution kept 32 units of quota debt per element: the load debited 40 for the ID and
+/// `VecPopBack` credited its packed size, 8, while plain execution credited 40 and then 140 on
+/// the drop of the popped struct.
+///
+/// A delayed-field ID in a general vector was the only slot that the vector hooks priced
+/// differently from the whole-value walks. A stored `vector<u64>` is a `VecU64`, whose walk
+/// charges 8 per element, the same as its packed price, so it has no such gap and needs no
+/// control here.
+#[test]
+fn test_consuming_a_stored_vector_of_derived_strings_does_not_leave_block_with_less_quota() {
+    let (mut h, _) = new_harness();
+    let mut accounts = vec![];
+    for (i, k) in [1u64, 4].into_iter().enumerate() {
+        let acc = h.new_account_at(AccountAddress::from_hex_literal(&format!("0xbee{i}")).unwrap());
+        run_setup(&mut h, &acc, "init_dsvec", vec![arg(k)]);
+        let holder =
+            h.new_account_at(AccountAddress::from_hex_literal(&format!("0xbed{i}")).unwrap());
+        run_setup(&mut h, &holder, "init_dsvec_obj", vec![arg(k)]);
+        accounts.push((k, acc, holder));
+    }
+    h.new_epoch();
+    exact_gas(&mut h);
+    set_metering(&mut h, true);
+    let mut seen = vec![];
+    let mut violations = vec![];
+    for (k, acc, holder) in accounts {
+        for route in [
+            "consume_borrow",
+            "consume_from",
+            "consume_exists",
+            "consume_object",
+        ] {
+            let on = if route.ends_with("exists") || route.ends_with("object") {
+                &holder
+            } else {
+                &acc
+            };
+            let txn = signed_entry(&mut h, on, route, vec![arg(on.address())]);
+            let block = min_quota(&mut h, &txn, false);
+            let plain = min_quota(&mut h, &txn, true);
+            println!("k={k} {route}: block {block} plain {plain}");
+            if block > plain {
+                violations.push(format!("k={k} {route}: block {block} > plain {plain}"));
+            }
+            seen.push((k, route, block, plain));
+        }
+    }
+    assert!(violations.is_empty(), "{violations:#?}");
+    // With the fix an ID leaves no quota debt, so what a route needs does not depend on the
+    // number of elements, in either executor.
+    for route in 0..4 {
+        let (small, large) = (seen[route], seen[4 + route]);
+        assert_eq!(small.2, large.2, "{}", small.1);
+        assert_eq!(small.3, large.3, "{}", small.1);
+    }
+}
+
+/// A vector of derived strings that is created in the transaction (pushed one by one, or packed
+/// by a vector literal) and dropped whole, followed by a common allocation. With the flag on,
+/// block and plain execution need the same quota.
+///
+/// Push and pop (or pack and unpack) of the same elements cancel at any slot price, so they
+/// cannot tell a wrong price from a right one. This does not: the drop of the whole vector
+/// credits the whole-walk price of each slot. Before the vector hooks priced an ID like the
+/// whole walks, block execution minted 32 units of quota per element, so that it needed less
+/// than plain execution.
+///
+/// With the flag off the old prices stay: block needs exactly 32 units per element less.
+///
+/// A non-empty `VecUnpack` is not exercised: the Move compiler emits `VecUnpack` only for
+/// `vector::destroy_empty` (zero elements), so no Move source reaches it. It sizes its slots
+/// with the same function as the other three hooks, which the unit test of that function covers.
+#[test]
+fn test_dropping_a_local_vector_of_derived_strings_needs_the_same_quota_in_both_executors() {
+    let (mut h, _) = new_harness();
+    let acc = h.new_account_at(AccountAddress::from_hex_literal("0xbee9").unwrap());
+    h.new_epoch();
+    exact_gas(&mut h);
+    let calls = [
+        ("push_drop_local", vec![arg(1u64)], 1u64),
+        ("push_drop_local", vec![arg(4u64)], 4),
+        ("pack_drop_local", vec![], 4),
+    ];
+    let mut violations = vec![];
+    let mut legacy = vec![];
+    for on in [true, false] {
+        set_metering(&mut h, on);
+        for (name, args, elements) in &calls {
+            let txn = signed_entry(&mut h, &acc, name, args.clone());
+            let block = min_quota(&mut h, &txn, false);
+            let plain = min_quota(&mut h, &txn, true);
+            println!("flag on={on} {name} ({elements}): block {block} plain {plain}");
+            if on && block != plain {
+                violations.push(format!("{name}: block {block} plain {plain}"));
+            }
+            if !on {
+                legacy.push((*name, *elements, block, plain));
+            }
+        }
+    }
+    assert!(violations.is_empty(), "{violations:#?}");
+    // Flag off: unchanged. Block mints 32 units of quota per dropped element.
+    for (name, elements, block, plain) in legacy {
+        assert_eq!(block + 32 * elements, plain, "{name}");
+    }
 }

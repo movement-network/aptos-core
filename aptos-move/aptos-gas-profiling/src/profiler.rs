@@ -563,6 +563,8 @@ where
 
     delegate! {
         fn algebra(&self) -> &Self::Algebra;
+
+        fn meters_value_graph_traversals(&self) -> bool;
     }
 
     delegate_mut! {

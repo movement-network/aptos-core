@@ -23,7 +23,7 @@ use aptos_types::{
         EntryFunction, ExecutionStatus, SignedTransaction, TransactionPayload, TransactionStatus,
     },
 };
-use move_core_types::account_address::AccountAddress;
+use move_core_types::{account_address::AccountAddress, parser::parse_struct_tag};
 use std::str::FromStr;
 
 const TEST_SOURCE: &str = r#"
@@ -34,7 +34,11 @@ module 0xcafe::dtest {
     use std::vector;
     use aptos_std::table::{Self, Table};
     use aptos_framework::aggregator_v2::{Self, Aggregator, AggregatorSnapshot, DerivedStringSnapshot};
-    use aptos_framework::object;
+    use aptos_framework::object::{Self, Object};
+    use std::fixed_point32::FixedPoint32;
+    use std::option::Option;
+    use std::string::String;
+    use aptos_std::fixed_point64::FixedPoint64;
 
     struct Ds has key { s: DerivedStringSnapshot }
     struct DsBox has key { t: Table<u64, DerivedStringSnapshot> }
@@ -298,6 +302,27 @@ module 0xcafe::dtest {
         let _w = common_allocation();
     }
 
+    // Transaction arguments that the framework's constructors build: `String` (shortcut, no Move
+    // code), `Option`, `FixedPoint32`, `FixedPoint64` (Move code) and `Object<Ds>` (a cold load).
+    public entry fun arg_str(_s: String) {}
+    public entry fun arg_opt(_o: Option<u64>) {}
+    public entry fun arg_fp32(_f: FixedPoint32) {}
+    public entry fun arg_fp64(_f: FixedPoint64) {}
+    public entry fun arg_str_opt(_s: String, _o: Option<u64>) {}
+    public entry fun arg_obj(_o: Object<Ds>) {}
+    public entry fun arg_obj_twice(_a: Object<Ds>, _b: Object<Ds>) {}
+    public entry fun arg_vec_obj(_v: vector<Object<Ds>>) {}
+    // The control for `arg_obj`: the same constructor, called by the body.
+    public entry fun arg_ctl(a: address) { let _o = object::address_to_object<Ds>(a); }
+    // An `Object<Ds>` argument, whose resource the body moves out, unpacks and drops, then a
+    // common allocation.
+    public entry fun consume_obj_arg(o: Object<Ds>) acquires Ds {
+        let Ds { s: _ } = move_from<Ds>(object::object_address(&o));
+        let _w = common_allocation();
+    }
+    #[view]
+    public fun view_obj(_o: Object<Ds>): u64 { 1 }
+
     // Derived strings created in the transaction and pushed into a vector that is then dropped
     // whole, by a callee, before the common allocation.
     fun fill_and_drop(k: u64) {
@@ -445,6 +470,18 @@ fn signed_entry_in(
     name: &str,
     args: Vec<Vec<u8>>,
 ) -> SignedTransaction {
+    let max_gas = h.max_gas_per_txn;
+    signed_entry_with_gas(h, acc, module, name, args, max_gas)
+}
+
+fn signed_entry_with_gas(
+    h: &mut MoveHarness,
+    acc: &Account,
+    module: &str,
+    name: &str,
+    args: Vec<Vec<u8>>,
+    max_gas: u64,
+) -> SignedTransaction {
     let MemberId {
         module_id,
         member_id,
@@ -453,7 +490,7 @@ fn signed_entry_in(
         .chain_id(h.executor.get_chain_id())
         .ttl(h.executor.get_block_time() + 3_600_000_000)
         .sequence_number(h.sequence_number(acc.address()))
-        .max_gas_amount(h.max_gas_per_txn)
+        .max_gas_amount(max_gas)
         .gas_unit_price(h.default_gas_unit_price)
         .payload(TransactionPayload::EntryFunction(EntryFunction::new(
             module_id,
@@ -1393,4 +1430,298 @@ fn test_dropping_a_local_vector_of_derived_strings_needs_the_same_quota_in_both_
     for (name, elements, block, plain) in legacy {
         assert_eq!(block + 32 * elements, plain, "{name}");
     }
+}
+
+/// The address of the object that `init_obj` created, kept in `ObjAddr` under `acc`.
+fn object_of(h: &MoveHarness, acc: &Account) -> AccountAddress {
+    #[derive(serde::Deserialize)]
+    struct ObjAddr {
+        a: AccountAddress,
+    }
+    h.read_resource::<ObjAddr>(
+        acc.address(),
+        parse_struct_tag("0xcafe::dtest::ObjAddr").unwrap(),
+    )
+    .unwrap()
+    .a
+}
+
+/// Execution plus IO gas of one signed transaction through block execution and through the
+/// plain gas profiler (which checks that its events add up to the meter's total when it
+/// finishes). Neither applies its output.
+fn exec_io_gas(h: &MoveHarness, txn: &SignedTransaction) -> (u64, u64) {
+    let outputs = h.executor.execute_block(vec![txn.clone()]).unwrap();
+    assert_success!(outputs[0].status().to_owned());
+    let fee = outputs[0].try_extract_fee_statement().unwrap().unwrap();
+    let block = fee.execution_gas_used() + fee.io_gas_used();
+    let (output, log) = h
+        .executor
+        .execute_transaction_with_gas_profiler(txn.clone())
+        .unwrap();
+    assert_success!(output.status().to_owned());
+    let fee = output.try_extract_fee_statement().unwrap().unwrap();
+    let plain = fee.execution_gas_used() + fee.io_gas_used();
+    assert_eq!(u64::from(log.exec_io.total), plain);
+    (block, plain)
+}
+
+/// Gas, flag off and flag on, of a call, in block and plain execution (execution plus IO).
+#[derive(Debug, Clone, Copy)]
+struct Total {
+    block_off: u64,
+    plain_off: u64,
+    block_on: u64,
+    plain_on: u64,
+}
+
+fn total(h: &mut MoveHarness, acc: &Account, name: &str, args: Vec<Vec<u8>>) -> Total {
+    let txn = signed_entry(h, acc, name, args);
+    set_metering(h, false);
+    let (block_off, plain_off) = exec_io_gas(h, &txn);
+    set_metering(h, true);
+    let (block_on, plain_on) = exec_io_gas(h, &txn);
+    set_metering(h, false);
+    let t = Total {
+        block_off,
+        plain_off,
+        block_on,
+        plain_on,
+    };
+    println!("{name}: {t:?}");
+    t
+}
+
+/// An `Object<Ds>` transaction argument is built by `object::address_to_object<Ds>`, which
+/// loads `Ds` into the session before the entry function runs. The entry function moves `Ds`
+/// out, unpacks it, drops the derived string and makes a common allocation. The quota that the
+/// call needs must not be larger in block execution (where the string is an ID) than in plain
+/// execution (where it is a struct).
+///
+/// Before the argument constructors ran with the transaction's meter under the flag, nothing
+/// debited the load (the no-op meter took it), while unpacking and dropping `Ds` credited the
+/// quota: 40 in block execution and 180 in plain execution, so plain execution got 140 more
+/// free quota than block execution.
+#[test]
+fn test_object_argument_does_not_leave_block_with_less_quota() {
+    let (mut h, _) = new_harness();
+    let acc = h.new_account_at(AccountAddress::from_hex_literal("0xbeef").unwrap());
+    run_setup(&mut h, &acc, "init_obj", vec![
+        arg(0u8),
+        arg(3u64),
+        arg(0u64),
+    ]);
+    let object = object_of(&h, &acc);
+    h.new_epoch();
+    exact_gas(&mut h);
+    set_metering(&mut h, true);
+    let txn = signed_entry(&mut h, &acc, "consume_obj_arg", vec![arg(object)]);
+    let block = min_quota(&mut h, &txn, false);
+    let plain = min_quota(&mut h, &txn, true);
+    println!("consume_obj_arg: block {block} plain {plain}");
+    assert!(block <= plain, "block needs {block}, plain needs {plain}");
+}
+
+/// What argument construction costs under flag 226, per constructor kind, and that block and
+/// plain execution charge the same for it.
+#[test]
+fn test_argument_construction_is_metered_under_the_flag() {
+    let prices = Prices::new();
+    let (mut h, _) = new_harness();
+    // Two objects holding a short and a wide derived string.
+    let (short, wide) = (3u64, 100u64);
+    let acc1 = h.new_account_at(AccountAddress::from_hex_literal("0xbee1").unwrap());
+    let acc2 = h.new_account_at(AccountAddress::from_hex_literal("0xbee2").unwrap());
+    run_setup(&mut h, &acc1, "init_obj", vec![
+        arg(0u8),
+        arg(short),
+        arg(0u64),
+    ]);
+    run_setup(&mut h, &acc2, "init_obj", vec![
+        arg(0u8),
+        arg(wide),
+        arg(0u64),
+    ]);
+    let (o1, o2) = (object_of(&h, &acc1), object_of(&h, &acc2));
+    exact_gas(&mut h);
+
+    let t = |h: &mut MoveHarness, name: &str, args: Vec<Vec<u8>>| total(h, &acc1, name, args);
+    let base = t(&mut h, "noop", vec![]);
+    let string = t(&mut h, "arg_str", vec![arg("hello".to_string())]);
+    let option = t(&mut h, "arg_opt", vec![arg(vec![7u64])]);
+    let fp32 = t(&mut h, "arg_fp32", vec![arg(5u64)]);
+    let fp64 = t(&mut h, "arg_fp64", vec![arg(5u128)]);
+    let both = t(&mut h, "arg_str_opt", vec![
+        arg("hello".to_string()),
+        arg(vec![7u64]),
+    ]);
+    let cold1 = t(&mut h, "arg_obj", vec![arg(o1)]);
+    let cold2 = t(&mut h, "arg_obj", vec![arg(o2)]);
+    let twice1 = t(&mut h, "arg_obj_twice", vec![arg(o1), arg(o1)]);
+    let twice2 = t(&mut h, "arg_obj_twice", vec![arg(o2), arg(o2)]);
+    let vec_obj = t(&mut h, "arg_vec_obj", vec![arg(vec![o1, o2])]);
+    let ctl1 = t(&mut h, "arg_ctl", vec![arg(o1)]);
+    let ctl2 = t(&mut h, "arg_ctl", vec![arg(o2)]);
+
+    for (name, m) in [
+        ("noop", base),
+        ("string", string),
+        ("option", option),
+        ("fp32", fp32),
+        ("fp64", fp64),
+        ("string+option", both),
+        ("object cold 1", cold1),
+        ("object cold 2", cold2),
+        ("object twice 1", twice1),
+        ("object twice 2", twice2),
+        ("vector<object>", vec_obj),
+        ("control 1", ctl1),
+        ("control 2", ctl2),
+    ] {
+        // The same gas in both executors, with the flag off and with it on.
+        assert_eq!(m.block_off, m.plain_off, "{name} off");
+        assert_eq!(m.block_on, m.plain_on, "{name} on: {m:?}");
+        println!(
+            "{name}: flag on adds {} (flag off {}, on {})",
+            m.plain_on - m.plain_off,
+            m.plain_off,
+            m.plain_on
+        );
+    }
+
+    assert_eq!(base.plain_on, base.plain_off);
+    // A `String` argument runs no Move code: nothing is charged for it, flag on or off.
+    assert_eq!(string.plain_on, string.plain_off);
+    assert_eq!(
+        both.plain_on - both.plain_off,
+        option.plain_on - option.plain_off
+    );
+    // `Option` and the fixed-point types run Move code: the flag makes them cost something.
+    for m in [option, fp32, fp64] {
+        assert!(m.plain_on > m.plain_off);
+    }
+    // A cold `Object<Ds>` is charged, flag on: instructions, the loads' IO and the traversal of
+    // `Ds`. Flag off the whole construction is free.
+    assert_eq!(cold1.plain_off, cold2.plain_off);
+    assert!(cold1.plain_on > cold1.plain_off);
+    // The traversal of `Ds` is taken exactly once. A body that builds the same object itself
+    // pays the same IO, flag on or off, and the traversal under the flag. So the difference
+    // that the object's size makes under the flag is the same as for the control, plus nothing.
+    let delta_traversal = 42
+        * (prices.derived(calculate_width_for_constant_string(wide as usize))
+            - prices.derived(calculate_width_for_constant_string(short as usize)));
+    assert_eq!(
+        cold2.plain_on - cold1.plain_on,
+        (ctl2.plain_off - ctl1.plain_off) + delta_traversal,
+        "the traversal of Ds is charged exactly once"
+    );
+    assert_eq!(
+        ctl2.plain_on - ctl1.plain_on,
+        (ctl2.plain_off - ctl1.plain_off) + delta_traversal
+    );
+    // When the resource is already in the session the next constructor adds no load: what a
+    // second argument for the same object costs does not depend on the object's size.
+    assert_eq!(
+        twice1.plain_on - cold1.plain_on,
+        twice2.plain_on - cold2.plain_on,
+        "a cached Object<Ds> argument costs the same whatever Ds holds"
+    );
+    assert!(twice1.plain_on - cold1.plain_on < cold1.plain_on - cold1.plain_off);
+}
+
+fn block_status(h: &MoveHarness, txn: &SignedTransaction) -> TransactionStatus {
+    h.executor.execute_block(vec![txn.clone()]).unwrap()[0]
+        .status()
+        .clone()
+}
+
+/// Running out of gas while an argument is constructed is an `OUT_OF_GAS` under the flag, the
+/// status the body would give, not a deserialization error or an abort. A constructor that
+/// aborts (the object does not exist) keeps its status, with the flag on or off.
+#[test]
+fn test_argument_construction_out_of_gas_and_abort_statuses() {
+    let (mut h, _) = new_harness();
+    let acc = h.new_account_at(AccountAddress::from_hex_literal("0xbeef").unwrap());
+    run_setup(&mut h, &acc, "init_obj", vec![
+        arg(0u8),
+        arg(3u64),
+        arg(0u64),
+    ]);
+    let object = object_of(&h, &acc);
+    exact_gas(&mut h);
+
+    // Gas that suffices flag off, where the constructor is free, and not flag on.
+    let txn = signed_entry(&mut h, &acc, "arg_obj", vec![arg(object)]);
+    set_metering(&mut h, false);
+    let (off, _) = exec_io_gas(&h, &txn);
+    set_metering(&mut h, true);
+    let (on, _) = exec_io_gas(&h, &txn);
+    assert!(on > off);
+    let max_gas = off + (on - off) / 2;
+    let limited =
+        signed_entry_with_gas(&mut h, &acc, "dtest", "arg_obj", vec![arg(object)], max_gas);
+    set_metering(&mut h, false);
+    assert_success!(block_status(&h, &limited));
+    set_metering(&mut h, true);
+    let status = block_status(&h, &limited);
+    println!("max gas {max_gas} (flag off needs {off}, on {on}): {status:?}");
+    assert_eq!(
+        status,
+        TransactionStatus::Keep(ExecutionStatus::OutOfGas),
+        "block execution"
+    );
+    // The plain gas profiler, which also has to finish consistently with the constructor's
+    // frames cut short.
+    let plain = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        h.executor
+            .execute_transaction_with_gas_profiler(limited.clone())
+            .unwrap()
+            .0
+            .status()
+            .clone()
+    }));
+    println!("plain profiler: {plain:?}");
+    assert_eq!(
+        plain.expect("the gas profiler must not panic"),
+        TransactionStatus::Keep(ExecutionStatus::OutOfGas)
+    );
+
+    // A missing object is the constructor's own abort, the same with the flag on and off.
+    let missing = signed_entry(&mut h, &acc, "arg_obj", vec![arg(
+        AccountAddress::from_hex_literal("0x1234").unwrap(),
+    )]);
+    set_metering(&mut h, false);
+    let off = block_status(&h, &missing);
+    set_metering(&mut h, true);
+    let on = block_status(&h, &missing);
+    println!("missing object: off {off:?}, on {on:?}");
+    assert_eq!(off, on);
+    assert!(matches!(
+        on,
+        TransactionStatus::Keep(ExecutionStatus::MoveAbort { .. })
+    ));
+}
+
+/// A view function's `Object<Ds>` argument is built with the view's gas meter under the flag:
+/// the gas that the view reports includes it.
+#[test]
+fn test_view_function_argument_construction_is_metered_under_the_flag() {
+    let (mut h, _) = new_harness();
+    let acc = h.new_account_at(AccountAddress::from_hex_literal("0xbeef").unwrap());
+    run_setup(&mut h, &acc, "init_obj", vec![
+        arg(0u8),
+        arg(3u64),
+        arg(0u64),
+    ]);
+    let object = object_of(&h, &acc);
+    exact_gas(&mut h);
+    let run = |h: &mut MoveHarness, on: bool| {
+        set_metering(h, on);
+        let out = h.execute_view_function(entry("view_obj"), vec![], vec![arg(object)]);
+        assert!(out.values.is_ok(), "{:?}", out.values.err());
+        out.gas_used
+    };
+    let off = run(&mut h, false);
+    let on = run(&mut h, true);
+    println!("view_obj: gas off {off}, on {on}");
+    assert!(on > off);
 }

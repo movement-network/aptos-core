@@ -822,6 +822,9 @@ impl AptosVM {
             convert_txn_args(serialized_script.args()),
             &func,
             self.features().is_enabled(FeatureFlag::STRUCT_CONSTRUCTORS),
+            gas_meter,
+            self.features()
+                .is_enabled(FeatureFlag::METER_VALUE_GRAPH_TRAVERSALS),
         )?;
 
         session.execute_loaded_function(func, args, gas_meter, traversal_context, code_storage)?;
@@ -897,6 +900,9 @@ impl AptosVM {
             entry_fn.args().to_vec(),
             &function,
             struct_constructors_enabled,
+            gas_meter,
+            self.features()
+                .is_enabled(FeatureFlag::METER_VALUE_GRAPH_TRAVERSALS),
         )?;
 
         // Execute the function. The function also must be an entry function!
@@ -2425,6 +2431,9 @@ impl AptosVM {
             &func,
             metadata.as_ref().map(Arc::as_ref),
             vm.features().is_enabled(FeatureFlag::STRUCT_CONSTRUCTORS),
+            gas_meter,
+            vm.features()
+                .is_enabled(FeatureFlag::METER_VALUE_GRAPH_TRAVERSALS),
         )?;
 
         Ok(session

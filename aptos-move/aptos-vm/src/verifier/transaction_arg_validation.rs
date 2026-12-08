@@ -105,6 +105,9 @@ pub(crate) fn get_allowed_structs(
 /// 3. check arg types are allowed after signers
 ///
 /// after validation, add senders and non-signer arguments to generate the final args
+///
+/// `meter_construction` selects whether the argument constructors run with the transaction's
+/// `gas_meter` (it is set under `METER_VALUE_GRAPH_TRAVERSALS`) or unmetered, as before.
 pub(crate) fn validate_combine_signer_and_txn_args(
     session: &mut SessionExt<impl AptosMoveResolver>,
     module_storage: &impl ModuleStorage,
@@ -112,6 +115,8 @@ pub(crate) fn validate_combine_signer_and_txn_args(
     args: Vec<Vec<u8>>,
     func: &LoadedFunction,
     are_struct_constructors_enabled: bool,
+    gas_meter: &mut impl GasMeter,
+    meter_construction: bool,
 ) -> Result<Vec<Vec<u8>>, VMStatus> {
     let _timer = VM_TIMER.timer_with_label("AptosVM::validate_combine_signer_and_txn_args");
 
@@ -166,8 +171,11 @@ pub(crate) fn validate_combine_signer_and_txn_args(
     }
 
     // This also validates that the args are valid. If they are structs, they have to be allowed
-    // and must be constructed successfully. If construction fails, this would fail with a
-    // FAILED_TO_DESERIALIZE_ARGUMENT error.
+    // and must be constructed successfully. Malformed BCS framing or exceeding the invocation
+    // budget fail with FAILED_TO_DESERIALIZE_ARGUMENT; a String whose bytes are not valid UTF-8
+    // aborts with sub status 1 when struct constructors are enabled; a constructor that aborts
+    // (for example a missing object) keeps its abort status; under flag 226, gas, quota and
+    // limit errors from a metered constructor propagate with their own status.
     let args = construct_args(
         session,
         module_storage,
@@ -176,6 +184,8 @@ pub(crate) fn validate_combine_signer_and_txn_args(
         func.ty_args(),
         allowed_structs,
         false,
+        gas_meter,
+        meter_construction,
     )?;
 
     // Combine signer and non-signer arguments.
@@ -231,9 +241,48 @@ pub(crate) fn construct_args(
     ty_args: &[Type],
     allowed_structs: &ConstructorMap,
     is_view: bool,
+    gas_meter: &mut impl GasMeter,
+    meter_construction: bool,
 ) -> Result<Vec<Vec<u8>>, VMStatus> {
-    // Perhaps in a future we should do proper gas metering here
-    let mut gas_meter = UnmeteredGasMeter;
+    // The constructors (`Object<T>` loads the resource `T` into the session, `Option` and the
+    // fixed-point types run Move code) are metered with the transaction's meter only when
+    // `meter_construction` is set. Otherwise they run unmetered, as they always have, and the
+    // gas, quota and IO of everything they touch go to a no-op meter.
+    if meter_construction {
+        construct_args_with_meter(
+            session,
+            module_storage,
+            types,
+            args,
+            ty_args,
+            allowed_structs,
+            is_view,
+            gas_meter,
+        )
+    } else {
+        construct_args_with_meter(
+            session,
+            module_storage,
+            types,
+            args,
+            ty_args,
+            allowed_structs,
+            is_view,
+            &mut UnmeteredGasMeter,
+        )
+    }
+}
+
+fn construct_args_with_meter(
+    session: &mut SessionExt<impl AptosMoveResolver>,
+    module_storage: &impl ModuleStorage,
+    types: &[Type],
+    args: Vec<Vec<u8>>,
+    ty_args: &[Type],
+    allowed_structs: &ConstructorMap,
+    is_view: bool,
+    gas_meter: &mut impl GasMeter,
+) -> Result<Vec<Vec<u8>>, VMStatus> {
     let mut res_args = vec![];
     if types.len() != args.len() {
         return Err(invalid_signature());
@@ -249,7 +298,7 @@ pub(crate) fn construct_args(
             &ty,
             allowed_structs,
             arg,
-            &mut gas_meter,
+            gas_meter,
             is_view,
         )?;
         res_args.push(arg);

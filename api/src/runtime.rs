@@ -252,8 +252,11 @@ pub fn attach_poem_to_runtime(
                     ),
             )
             .with(cors)
-            .with_if(config.api.compression_enabled, Compression::new())
+            // The last `with` runs first. PostSizeLimit must run after Compression
+            // decompresses the request body, so its byte cap counts what the
+            // handlers will buffer; Content-Length is still the compressed size.
             .with(PostSizeLimit::new(size_limit))
+            .with_if(config.api.compression_enabled, Compression::new())
             // NOTE: Make sure to keep this after all the `with` middleware.
             .catch_all_error(convert_error)
             .around(middleware_log);

@@ -1,4 +1,4 @@
-module 0x1::effect_order_b {
+module 0xcafe::effect_order_b {
     use aptos_framework::aggregator_v2::{Aggregator, create_unbounded_aggregator};
 
     /// Holds a closure that captures an aggregator, so writing it fails with

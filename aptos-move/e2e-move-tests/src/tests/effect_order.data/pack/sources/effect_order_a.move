@@ -1,4 +1,4 @@
-module 0x1::effect_order_a {
+module 0xcafe::effect_order_a {
     use aptos_framework::aggregator_v2::{Aggregator, create_unbounded_aggregator};
 
     /// Holds more delayed fields than a single resource may serialize, so writing it fails with

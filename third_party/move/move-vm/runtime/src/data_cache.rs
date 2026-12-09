@@ -101,27 +101,39 @@ impl TransactionDataCache {
     ) -> PartialVMResult<Changes<Resource>> {
         let mut change_set = Changes::<Resource>::new();
         for (addr, account_data_cache) in self.account_map.into_iter() {
-            // Process resources in StructTag order. The first serialization error is returned, so
-            // the order must be the same on every node, independent of module loading order.
-            let mut entries = account_data_cache.into_values().collect::<Vec<_>>();
-            entries.sort_by(|a, b| a.struct_tag.cmp(&b.struct_tag));
+            // Keep only the resources this transaction changed (reads produce no effect), then
+            // convert them in StructTag order. The first serialization error is returned, so the
+            // order must be the same on every node, independent of module loading order.
+            let mut changed = account_data_cache
+                .into_values()
+                .filter_map(|entry| {
+                    let DataCacheEntry {
+                        struct_tag,
+                        layout,
+                        contains_delayed_fields,
+                        value,
+                    } = entry;
+                    value
+                        .into_effect_with_layout(layout)
+                        .map(|op| (struct_tag, contains_delayed_fields, op))
+                })
+                .collect::<Vec<_>>();
+            changed.sort_by(|a, b| a.0.cmp(&b.0));
+            // Each runtime type of a resource maps to exactly one StructTag, so a tie here would
+            // mean two cache entries for one resource, and the HashMap's order would pick one.
+            debug_assert!(
+                changed.windows(2).all(|pair| pair[0].0 != pair[1].0),
+                "duplicate StructTag in the data cache of one account"
+            );
 
             let mut resources = BTreeMap::new();
-            for entry in entries {
-                let DataCacheEntry {
+            for (struct_tag, contains_delayed_fields, op) in changed {
+                resources.insert(
                     struct_tag,
-                    layout,
-                    contains_delayed_fields,
-                    value,
-                } = entry;
-                if let Some(op) = value.into_effect_with_layout(layout) {
-                    resources.insert(
-                        struct_tag,
-                        op.and_then(|(value, layout)| {
-                            resource_converter(value, layout, contains_delayed_fields)
-                        })?,
-                    );
-                }
+                    op.and_then(|(value, layout)| {
+                        resource_converter(value, layout, contains_delayed_fields)
+                    })?,
+                );
             }
             if !resources.is_empty() {
                 change_set
@@ -297,11 +309,13 @@ mod tests {
     fn effects_error_is_independent_of_struct_name_index_order() {
         // `0x1::m::A` fails with TOO_MANY_DELAYED_FIELDS, `0x1::m::B` with VALUE_SERIALIZATION_ERROR.
         let converter = |_: Value, _: MoveTypeLayout, contains_delayed_fields: bool| {
-            Err::<(), _>(PartialVMError::new(if contains_delayed_fields {
-                StatusCode::TOO_MANY_DELAYED_FIELDS
-            } else {
-                StatusCode::VALUE_SERIALIZATION_ERROR
-            }))
+            Err::<(), _>(PartialVMError::new(
+                if contains_delayed_fields {
+                    StatusCode::TOO_MANY_DELAYED_FIELDS
+                } else {
+                    StatusCode::VALUE_SERIALIZATION_ERROR
+                },
+            ))
         };
 
         for (a_idx, b_idx) in [(0, 1), (1, 0)] {

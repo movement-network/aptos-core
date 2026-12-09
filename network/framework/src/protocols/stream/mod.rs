@@ -280,8 +280,9 @@ mod test {
         let mut buffer = InboundStreamBuffer::new(MAX_FRAGMENTS);
         assert!(buffer.new_stream(header(1, 0)).is_err());
 
-        // No stream was opened, so fragments cannot be buffered against it.
-        // Sending enough fragments to overflow a u8 counter must not panic.
+        // The rejected header left no stream behind, so every fragment is refused as having
+        // no stream to join; none is buffered. (The u8 counter overflow inside a stream is
+        // covered by full_u8_stream_does_not_overflow.)
         for fragment_id in 0..=u8::MAX {
             assert!(buffer.append_fragment(fragment(1, fragment_id)).is_err());
         }
@@ -331,6 +332,70 @@ mod test {
         // error, not an arithmetic overflow panic.
         assert!(stream.append_fragment(fragment(1, 0)).is_err());
         assert!(stream.append_fragment(fragment(1, u8::MAX)).is_err());
+    }
+
+    fn direct_send(len: usize) -> NetworkMessage {
+        NetworkMessage::DirectSendMsg(DirectSendMsg {
+            protocol_id: ProtocolId::MempoolDirectSend,
+            priority: 0,
+            raw_msg: (0..len).map(|i| i as u8).collect(),
+        })
+    }
+
+    // 128-byte frames minus the 64-byte header allowance leave 64 data bytes per frame.
+    const FRAME_SIZE: usize = 128;
+    const FRAME_DATA: usize = FRAME_SIZE - 64;
+
+    /// A message that fits in one frame must not be streamed: splitting it would leave no data
+    /// for fragments and produce a header that declares zero fragments.
+    #[test]
+    fn outbound_rejects_message_that_fits_in_one_frame() {
+        // Keep the receiver alive: if it were dropped, a send would fail and stream_message
+        // would return an error for the wrong reason.
+        let (stream_tx, _stream_rx) = aptos_channels::new_test(16);
+        let mut outbound = OutboundStream::new(FRAME_SIZE, FRAME_DATA * 255, stream_tx);
+        let message = direct_send(FRAME_DATA);
+        assert!(!outbound.should_stream(&message));
+        let error = futures::executor::block_on(outbound.stream_message(message)).unwrap_err();
+        assert!(
+            error.to_string().contains("does not exceed frame size"),
+            "unexpected error: {}",
+            error
+        );
+    }
+
+    /// One byte over the frame size streams as a header and a single one-byte fragment, which
+    /// the receiver reassembles into the original message.
+    #[test]
+    fn outbound_message_one_byte_over_frame_streams_one_fragment() {
+        use futures::StreamExt;
+
+        let (stream_tx, stream_rx) = aptos_channels::new_test(16);
+        let mut outbound = OutboundStream::new(FRAME_SIZE, FRAME_DATA * 255, stream_tx);
+        let message = direct_send(FRAME_DATA + 1);
+        assert!(outbound.should_stream(&message));
+        futures::executor::block_on(outbound.stream_message(message.clone())).unwrap();
+        drop(outbound);
+
+        let sent = futures::executor::block_on(stream_rx.collect::<Vec<_>>());
+        assert_eq!(sent.len(), 2);
+        let mut buffer = InboundStreamBuffer::new(MAX_FRAGMENTS);
+        let mut reassembled = None;
+        for multiplex_message in sent {
+            match multiplex_message {
+                MultiplexMessage::Stream(StreamMessage::Header(header)) => {
+                    assert_eq!(header.num_fragments, 1);
+                    buffer.new_stream(header).unwrap();
+                },
+                MultiplexMessage::Stream(StreamMessage::Fragment(fragment)) => {
+                    assert_eq!(fragment.fragment_id, 1);
+                    assert_eq!(fragment.raw_data.len(), 1);
+                    reassembled = buffer.append_fragment(fragment).unwrap();
+                },
+                other => panic!("unexpected message {:?}", other),
+            }
+        }
+        assert_eq!(reassembled, Some(message));
     }
 
     #[test]

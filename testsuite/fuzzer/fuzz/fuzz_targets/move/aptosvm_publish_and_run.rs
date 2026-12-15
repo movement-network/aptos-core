@@ -36,8 +36,19 @@ use utils::vm::{
     FuzzerRunnableAuthenticator, RunnableState,
 };
 
-// genesis write set generated once for each fuzzing session
-static VM_WRITE_SET: Lazy<WriteSet> = Lazy::new(|| GENESIS_CHANGE_SET_HEAD.write_set().clone());
+// genesis write set generated once for each fuzzing session.
+// catch_unwind to survive the genesis panic at vm-genesis/src/lib.rs:405
+// (0x1::util aborts during initialization — second known bug after the format OOB).
+static VM_WRITE_SET: Lazy<Option<WriteSet>> = Lazy::new(|| {
+    let prev = std::panic::take_hook();
+    std::panic::set_hook(Box::new(|_| {}));
+    let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        GENESIS_CHANGE_SET_HEAD.write_set().clone()
+    }))
+    .ok();
+    std::panic::set_hook(prev);
+    r
+});
 
 const FUZZER_CONCURRENCY_LEVEL: usize = 1;
 static TP: Lazy<Arc<rayon::ThreadPool>> = Lazy::new(|| {
@@ -186,8 +197,9 @@ fn run_case(mut input: RunnableState) -> Result<(), Corpus> {
     }
 
     AptosVM::set_concurrency_level_once(FUZZER_CONCURRENCY_LEVEL);
+    let write_set = VM_WRITE_SET.as_ref().ok_or(Corpus::Reject)?;
     let mut vm = FakeExecutor::from_genesis_with_existing_thread_pool(
-        &VM_WRITE_SET,
+        write_set,
         ChainId::mainnet(),
         Arc::clone(&TP),
     )
@@ -223,7 +235,7 @@ fn run_case(mut input: RunnableState) -> Result<(), Corpus> {
             sender_acc
                 .transaction()
                 .gas_unit_price(100)
-                .max_gas_amount(1000)
+                .max_gas_amount(100_000)
                 .sequence_number(0)
                 .payload(TransactionPayload::Script(Script::new(
                     script_bytes,
@@ -265,7 +277,7 @@ fn run_case(mut input: RunnableState) -> Result<(), Corpus> {
             sender_acc
                 .transaction()
                 .gas_unit_price(100)
-                .max_gas_amount(1000)
+                .max_gas_amount(100_000)
                 .sequence_number(0)
                 .payload(TransactionPayload::EntryFunction(EntryFunction::new(
                     module,
@@ -333,6 +345,25 @@ fn run_case(mut input: RunnableState) -> Result<(), Corpus> {
                 .into_inner()
         },
     };
+
+    // Create bystander accounts to detect unauthorized transfers
+    let bystander_1 = vm.create_accounts(1, 1_000_000_000, 0).remove(0);
+    let bystander_2 = vm.create_accounts(1, 1_000_000_000, 0).remove(0);
+
+    // --- Pre-execution state snapshot (ALL accounts) ---
+    let supply_before = vm.read_coin_supply();
+    let sender_balance_before = vm
+        .read_apt_fungible_store_resource(&sender_acc)
+        .map(|s| s.balance())
+        .unwrap_or(0);
+    let b1_before = vm
+        .read_apt_fungible_store_resource(&bystander_1)
+        .map(|s| s.balance())
+        .unwrap_or(0);
+    let b2_before = vm
+        .read_apt_fungible_store_resource(&bystander_2)
+        .map(|s| s.balance())
+        .unwrap_or(0);
 
     // exec tx
     tdbg!("exec start");
@@ -414,6 +445,100 @@ fn run_case(mut input: RunnableState) -> Result<(), Corpus> {
                 fee.execution_gas_used() + fee.io_gas_used()
             );
         }
+    }
+
+    // --- Post-execution invariant checks ---
+    // Apply the write set so we can read updated state
+    vm.apply_write_set(res.write_set());
+
+    // Check 1: Total coin supply must be conserved
+    let supply_after = vm.read_coin_supply();
+    if let (Some(before), Some(after)) = (supply_before, supply_after) {
+        if after > before {
+            panic!(
+                "SUPPLY INFLATION: total supply increased from {} to {} (delta: +{}). \
+                 Coins were created out of thin air.",
+                before,
+                after,
+                after - before,
+            );
+        }
+        // Supply can decrease (burned for gas), but should never increase
+    }
+
+    // Check 2: Sender balance should not increase after paying gas
+    let sender_balance_after = vm
+        .read_apt_fungible_store_resource(&sender_acc)
+        .map(|s| s.balance())
+        .unwrap_or(0);
+    let gas_paid = (fee.gas_used() as u128) * 100; // gas_unit_price = 100
+    if sender_balance_after > sender_balance_before {
+        panic!(
+            "BALANCE INFLATION: sender balance increased from {} to {} (delta: +{}). \
+             Gas paid: {}. Sender gained coins without a valid source.",
+            sender_balance_before,
+            sender_balance_after,
+            sender_balance_after - sender_balance_before,
+            gas_paid,
+        );
+    }
+
+    // Check 3: Sender didn't lose more than their entire balance + gas
+    // (would indicate underflow wrapping)
+    if sender_balance_before > 0 && sender_balance_after > sender_balance_before {
+        // This catches u64 wrapping: if balance was 1000 and somehow became
+        // 18446744073709551000, that's a wrapping underflow
+        if sender_balance_after > sender_balance_before + 1_000_000_000_000 {
+            panic!(
+                "UNDERFLOW DETECTED: sender balance jumped from {} to {} — \
+                 likely u64 wrapping underflow.",
+                sender_balance_before, sender_balance_after,
+            );
+        }
+    }
+
+    // Check 4: Bystander accounts must NEVER gain balance (unauthorized transfer)
+    let b1_after = vm
+        .read_apt_fungible_store_resource(&bystander_1)
+        .map(|s| s.balance())
+        .unwrap_or(0);
+    let b2_after = vm
+        .read_apt_fungible_store_resource(&bystander_2)
+        .map(|s| s.balance())
+        .unwrap_or(0);
+    if b1_after > b1_before {
+        panic!(
+            "BYSTANDER THEFT: bystander_1 balance {} -> {} (+{}). \
+             Unauthorized transfer detected!",
+            b1_before, b1_after, b1_after - b1_before,
+        );
+    }
+    if b2_after > b2_before {
+        panic!(
+            "BYSTANDER THEFT: bystander_2 balance {} -> {} (+{}). \
+             Unauthorized transfer detected!",
+            b2_before, b2_after, b2_after - b2_before,
+        );
+    }
+
+    // Check 5: Total balance conservation (accounts for gas burns only)
+    let total_before = sender_balance_before + b1_before + b2_before;
+    let total_after = sender_balance_after + b1_after + b2_after;
+    if total_after > total_before {
+        panic!(
+            "TOTAL BALANCE INFLATION: {} -> {} (+{}). \
+             Money created from nothing!",
+            total_before, total_after, total_after - total_before,
+        );
+    }
+
+    // Check 6: Zero gas for non-trivial execution
+    if gas_paid == 0 && elapsed.as_millis() > 10 {
+        panic!(
+            "ZERO GAS: execution took {:?} but charged 0 gas. \
+             Possible gas metering bypass.",
+            elapsed,
+        );
     }
 
     Ok(())

@@ -140,6 +140,10 @@ pub(crate) struct KeyType<K: Hash + Clone + Debug + PartialOrd + Ord + Eq>(
 );
 
 impl<K: Hash + Clone + Debug + Eq + PartialOrd + Ord> ModulePath for KeyType<K> {
+    fn key_size_bytes(&self) -> usize {
+        std::mem::size_of::<K>()
+    }
+
     fn is_module_path(&self) -> bool {
         self.1
     }

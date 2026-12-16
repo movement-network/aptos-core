@@ -202,6 +202,10 @@ pub(crate) mod test {
     );
 
     impl<K: Hash + Clone + Eq + Debug> ModulePath for KeyType<K> {
+        fn key_size_bytes(&self) -> usize {
+            std::mem::size_of::<K>()
+        }
+
         fn is_module_path(&self) -> bool {
             false
         }

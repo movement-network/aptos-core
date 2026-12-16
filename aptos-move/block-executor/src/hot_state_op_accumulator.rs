@@ -5,6 +5,7 @@ use crate::counters::HOT_STATE_OP_ACCUMULATOR_COUNTER as COUNTER;
 use aptos_logger::error;
 use aptos_metrics_core::IntCounterHelper;
 use aptos_types::{
+    executable::ModulePath,
     state_store::{state_slot::StateSlot, TStateView},
     transaction::Version,
 };
@@ -29,6 +30,10 @@ pub struct BlockHotStateOpAccumulator<'base_view, Key, BaseView> {
     writes: hashbrown::HashSet<Key>,
     /// To prevent the block epilogue from being too heavy.
     max_promotions_per_block: usize,
+    /// Cap on the summed `key_size_bytes()` of promoted keys. A read-only key can be large (e.g. a
+    /// table item with a long key) and the epilogue carries each promoted key twice (payload and
+    /// write set), so the count cap alone does not bound the epilogue size.
+    max_promotion_bytes_per_block: usize,
     /// Every now and then refresh `hot_since_version` for hot items to prevent them from being
     /// evicted.
     refresh_interval_versions: usize,
@@ -36,11 +41,16 @@ pub struct BlockHotStateOpAccumulator<'base_view, Key, BaseView> {
 
 impl<'base_view, Key, BaseView> BlockHotStateOpAccumulator<'base_view, Key, BaseView>
 where
-    Key: PartialOrd + Ord + Send + Sync + Clone + Hash + Eq + Debug,
+    Key: PartialOrd + Ord + Send + Sync + Clone + Hash + Eq + Debug + ModulePath,
     BaseView: TStateView<Key = Key>,
 {
     /// TODO(HotState): make on-chain config
     const MAX_PROMOTIONS_PER_BLOCK: usize = 1024 * 10;
+    /// Byte budget for promoted keys per block, matching upstream aptos-core's default
+    /// (c8b51a1f5a20, `DEFAULT_MAX_PROMOTION_BYTES_PER_BLOCK`). With each key carried twice this
+    /// bounds the epilogue's promotion payload to about 1 MiB. m1 has no on-chain
+    /// `hot_state_config`, so this is a local const like the count cap.
+    const MAX_PROMOTION_BYTES_PER_BLOCK: usize = 512 * 1024;
     /// TODO(HotState): make on-chain config
     const REFRESH_INTERVAL_VERSIONS: usize = 1_000_000;
 
@@ -48,6 +58,7 @@ where
         Self::new_with_config(
             base_view,
             Self::MAX_PROMOTIONS_PER_BLOCK,
+            Self::MAX_PROMOTION_BYTES_PER_BLOCK,
             Self::REFRESH_INTERVAL_VERSIONS,
         )
     }
@@ -55,6 +66,7 @@ where
     pub fn new_with_config(
         base_view: &'base_view BaseView,
         max_promotions_per_block: usize,
+        max_promotion_bytes_per_block: usize,
         refresh_interval_versions: usize,
     ) -> Self {
         Self {
@@ -63,6 +75,7 @@ where
             to_make_hot: BTreeMap::new(),
             writes: hashbrown::HashSet::new(),
             max_promotions_per_block,
+            max_promotion_bytes_per_block,
             refresh_interval_versions,
         }
     }
@@ -129,21 +142,31 @@ where
     }
 
     pub fn get_slots_to_make_hot(&self) -> BTreeMap<Key, StateSlot> {
-        // Apply the per-block cap here rather than while accumulating, so the promoted subset is a
+        // Apply the per-block caps here rather than while accumulating, so the promoted subset is a
         // deterministic function of the accumulated keys and not of the (non-deterministic) order
-        // in which reads were observed. `to_make_hot` is ordered by key, so retain the smallest
-        // `max_promotions_per_block` keys, which every process computes identically.
-        if self.to_make_hot.len() > self.max_promotions_per_block {
-            let num_dropped = self.to_make_hot.len() - self.max_promotions_per_block;
-            COUNTER.inc_with_by(&["promotions_dropped_over_cap"], num_dropped as u64);
-            self.to_make_hot
-                .iter()
-                .take(self.max_promotions_per_block)
-                .map(|(key, slot)| (key.clone(), slot.clone()))
-                .collect()
-        } else {
-            self.to_make_hot.clone()
+        // in which reads were observed. `to_make_hot` is ordered by key, so walk it in key order
+        // and take keys until either the count cap or the byte budget binds. A key that does not
+        // fit the remaining byte budget is skipped (later, smaller keys may still fit), which every
+        // process computes identically.
+        let mut remaining_bytes = self.max_promotion_bytes_per_block;
+        let mut result = BTreeMap::new();
+        for (key, slot) in &self.to_make_hot {
+            if result.len() >= self.max_promotions_per_block {
+                break;
+            }
+            match remaining_bytes.checked_sub(key.key_size_bytes()) {
+                Some(remaining) => {
+                    remaining_bytes = remaining;
+                    result.insert(key.clone(), slot.clone());
+                },
+                None => continue,
+            }
         }
+        let num_dropped = self.to_make_hot.len() - result.len();
+        if num_dropped > 0 {
+            COUNTER.inc_with_by(&["promotions_dropped_over_cap"], num_dropped as u64);
+        }
+        result
     }
 
     pub fn should_refresh(&self, hot_since_version: Version) -> bool {
@@ -165,8 +188,29 @@ mod tests {
     /// This lets the tests exercise the cap in isolation from the slot classification logic.
     struct MockBaseView;
 
+    /// Test key whose size in bytes is its payload length.
+    #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+    struct SizedKey(u64, usize);
+
+    impl ModulePath for SizedKey {
+        fn is_module_path(&self) -> bool {
+            false
+        }
+
+        fn from_address_and_module_name(
+            _address: &aptos_types::account_address::AccountAddress,
+            _module_name: &move_core_types::identifier::IdentStr,
+        ) -> Self {
+            unimplemented!()
+        }
+
+        fn key_size_bytes(&self) -> usize {
+            self.1
+        }
+    }
+
     impl TStateView for MockBaseView {
-        type Key = u64;
+        type Key = SizedKey;
 
         fn get_usage(&self) -> StateViewResult<StateStorageUsage> {
             Ok(StateStorageUsage::new_untracked())
@@ -181,6 +225,17 @@ mod tests {
         }
     }
 
+    fn keys(ids: impl IntoIterator<Item = u64>) -> Vec<SizedKey> {
+        ids.into_iter().map(|i| SizedKey(i, 1)).collect()
+    }
+
+    fn ids(accu: &BlockHotStateOpAccumulator<SizedKey, MockBaseView>) -> Vec<u64> {
+        accu.get_slots_to_make_hot()
+            .into_keys()
+            .map(|k| k.0)
+            .collect()
+    }
+
     /// Feeding the same reads in two different orders must produce the exact same promoted subset,
     /// even when the number of eligible keys exceeds the per-block cap. This is the property that
     /// keeps validators from diverging when reads arrive in a non-deterministic (HashSet) order.
@@ -188,34 +243,31 @@ mod tests {
     fn cap_selection_is_independent_of_read_order() {
         const CAP: usize = 5;
         let base_view = MockBaseView;
-        let ascending: Vec<u64> = (0..20).collect();
-        let descending: Vec<u64> = (0..20).rev().collect();
+        let ascending = keys(0..20);
+        let descending = keys((0..20).rev());
 
-        let mut accu_asc = BlockHotStateOpAccumulator::new_with_config(&base_view, CAP, 1_000_000);
+        let mut accu_asc =
+            BlockHotStateOpAccumulator::new_with_config(&base_view, CAP, usize::MAX, 1_000_000);
         accu_asc.add_transaction(std::iter::empty(), ascending.iter());
 
-        let mut accu_desc = BlockHotStateOpAccumulator::new_with_config(&base_view, CAP, 1_000_000);
+        let mut accu_desc =
+            BlockHotStateOpAccumulator::new_with_config(&base_view, CAP, usize::MAX, 1_000_000);
         accu_desc.add_transaction(std::iter::empty(), descending.iter());
 
-        let promoted_asc: Vec<u64> = accu_asc.get_slots_to_make_hot().into_keys().collect();
-        let promoted_desc: Vec<u64> =
-            accu_desc.get_slots_to_make_hot().into_keys().collect();
-
-        assert_eq!(promoted_asc, promoted_desc);
+        assert_eq!(ids(&accu_asc), ids(&accu_desc));
         // The cap retains the smallest keys deterministically.
-        assert_eq!(promoted_asc, vec![0, 1, 2, 3, 4]);
+        assert_eq!(ids(&accu_asc), vec![0, 1, 2, 3, 4]);
     }
 
-    /// Below the cap, every eligible key is promoted.
+    /// Below the caps, every eligible key is promoted.
     #[test]
     fn all_keys_promoted_when_under_cap() {
         let base_view = MockBaseView;
-        let mut accu = BlockHotStateOpAccumulator::new_with_config(&base_view, 100, 1_000_000);
-        let reads: Vec<u64> = (0..10).collect();
+        let mut accu =
+            BlockHotStateOpAccumulator::new_with_config(&base_view, 100, usize::MAX, 1_000_000);
+        let reads = keys(0..10);
         accu.add_transaction(std::iter::empty(), reads.iter());
-
-        let promoted: Vec<u64> = accu.get_slots_to_make_hot().into_keys().collect();
-        assert_eq!(promoted, reads);
+        assert_eq!(ids(&accu), (0..10).collect::<Vec<_>>());
     }
 
     /// Keys written anywhere in the block are never promoted, regardless of whether the write is
@@ -223,16 +275,52 @@ mod tests {
     #[test]
     fn written_keys_are_excluded() {
         let base_view = MockBaseView;
-        let mut accu = BlockHotStateOpAccumulator::new_with_config(&base_view, 100, 1_000_000);
+        let mut accu =
+            BlockHotStateOpAccumulator::new_with_config(&base_view, 100, usize::MAX, 1_000_000);
 
-        // Read 1 first, then a later transaction writes it: it must be removed from promotions.
-        accu.add_transaction(std::iter::empty(), [1u64, 2, 3].iter());
-        accu.add_transaction([1u64].iter(), std::iter::empty());
-        // Write 5 first, then read it: it must never be added.
-        accu.add_transaction([5u64].iter(), std::iter::empty());
-        accu.add_transaction(std::iter::empty(), [5u64].iter());
+        accu.add_transaction(std::iter::empty(), keys([1, 2, 3]).iter());
+        accu.add_transaction(keys([1]).iter(), std::iter::empty());
+        accu.add_transaction(keys([5]).iter(), std::iter::empty());
+        accu.add_transaction(std::iter::empty(), keys([5]).iter());
 
-        let promoted: Vec<u64> = accu.get_slots_to_make_hot().into_keys().collect();
-        assert_eq!(promoted, vec![2, 3]);
+        assert_eq!(ids(&accu), vec![2, 3]);
+    }
+
+    /// Large read-only keys are bounded by the byte budget even when the count cap is far away.
+    #[test]
+    fn promotions_bounded_by_byte_budget() {
+        let base_view = MockBaseView;
+        // Count cap 1000 is irrelevant; byte budget 100 with 40-byte keys fits only two.
+        let mut accu =
+            BlockHotStateOpAccumulator::new_with_config(&base_view, 1000, 100, 1_000_000);
+        let reads: Vec<SizedKey> = (0..50).map(|i| SizedKey(i, 40)).collect();
+        accu.add_transaction(std::iter::empty(), reads.iter());
+
+        let promoted = accu.get_slots_to_make_hot();
+        let total: usize = promoted.keys().map(|k| k.key_size_bytes()).sum();
+        assert_eq!(promoted.len(), 2);
+        assert!(total <= 100);
+        assert_eq!(ids(&accu), vec![0, 1]);
+    }
+
+    /// A key too big for the remaining budget is skipped, later smaller keys still fit, and the
+    /// count cap still binds when it is the tighter limit.
+    #[test]
+    fn byte_budget_skips_oversize_and_count_cap_still_applies() {
+        let base_view = MockBaseView;
+        let reads = [
+            SizedKey(0, 60),
+            SizedKey(1, 60),
+            SizedKey(2, 10),
+            SizedKey(3, 10),
+        ];
+
+        let mut accu = BlockHotStateOpAccumulator::new_with_config(&base_view, 1000, 80, 1_000_000);
+        accu.add_transaction(std::iter::empty(), reads.iter());
+        assert_eq!(ids(&accu), vec![0, 2, 3]);
+
+        let mut accu = BlockHotStateOpAccumulator::new_with_config(&base_view, 1, 1000, 1_000_000);
+        accu.add_transaction(std::iter::empty(), reads.iter());
+        assert_eq!(ids(&accu), vec![0]);
     }
 }

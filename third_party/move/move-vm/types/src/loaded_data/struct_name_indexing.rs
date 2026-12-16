@@ -19,7 +19,10 @@ macro_rules! panic_error {
 
 /// Represents a unique identifier for the struct name. Note that this index has no public
 /// constructor - the only way to construct it is via [StructNameIndexMap].
-#[derive(Debug, Copy, Clone, Eq, Hash, Ord, PartialEq, PartialOrd)]
+///
+/// Does not implement [Ord]: indices are assigned in the order struct names are interned, which
+/// depends on module loading order and is not the same on every node.
+#[derive(Debug, Copy, Clone, Eq, Hash, PartialEq)]
 pub struct StructNameIndex(usize);
 
 impl StructNameIndex {

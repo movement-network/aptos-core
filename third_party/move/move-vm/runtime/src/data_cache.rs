@@ -25,7 +25,7 @@ use move_vm_types::{
     value_serde::{FunctionValueExtension, ValueSerDeContext},
     values::{GlobalValue, Value},
 };
-use std::collections::btree_map::{BTreeMap, Entry};
+use std::collections::{hash_map::Entry, BTreeMap, HashMap};
 
 /// An entry in the data cache, containing resource's [GlobalValue] as well as additional cached
 /// information such as tag, layout, and a flag whether there are any delayed fields inside the
@@ -57,7 +57,10 @@ impl DataCacheEntry {
 /// for a data store related to a transaction. Clients should create an instance of this type
 /// and pass it to the Move VM.
 pub struct TransactionDataCache {
-    account_map: BTreeMap<AccountAddress, BTreeMap<Type, DataCacheEntry>>,
+    // The inner map is keyed by the runtime [Type], whose identity depends on the order in which
+    // struct names were interned on this node. Never iterate over it directly when the order can
+    // be observed: see `into_custom_effects`.
+    account_map: BTreeMap<AccountAddress, HashMap<Type, DataCacheEntry>>,
 }
 
 impl TransactionDataCache {
@@ -98,22 +101,39 @@ impl TransactionDataCache {
     ) -> PartialVMResult<Changes<Resource>> {
         let mut change_set = Changes::<Resource>::new();
         for (addr, account_data_cache) in self.account_map.into_iter() {
-            let mut resources = BTreeMap::new();
-            for entry in account_data_cache.into_values() {
-                let DataCacheEntry {
-                    struct_tag,
-                    layout,
-                    contains_delayed_fields,
-                    value,
-                } = entry;
-                if let Some(op) = value.into_effect_with_layout(layout) {
-                    resources.insert(
+            // Keep only the resources this transaction changed (reads produce no effect), then
+            // convert them in StructTag order. The first serialization error is returned, so the
+            // order must be the same on every node, independent of module loading order.
+            let mut changed = account_data_cache
+                .into_values()
+                .filter_map(|entry| {
+                    let DataCacheEntry {
                         struct_tag,
-                        op.and_then(|(value, layout)| {
-                            resource_converter(value, layout, contains_delayed_fields)
-                        })?,
-                    );
-                }
+                        layout,
+                        contains_delayed_fields,
+                        value,
+                    } = entry;
+                    value
+                        .into_effect_with_layout(layout)
+                        .map(|op| (struct_tag, contains_delayed_fields, op))
+                })
+                .collect::<Vec<_>>();
+            changed.sort_by(|a, b| a.0.cmp(&b.0));
+            // Each runtime type of a resource maps to exactly one StructTag, so a tie here would
+            // mean two cache entries for one resource, and the HashMap's order would pick one.
+            debug_assert!(
+                changed.windows(2).all(|pair| pair[0].0 != pair[1].0),
+                "duplicate StructTag in the data cache of one account"
+            );
+
+            let mut resources = BTreeMap::new();
+            for (struct_tag, contains_delayed_fields, op) in changed {
+                resources.insert(
+                    struct_tag,
+                    op.and_then(|(value, layout)| {
+                        resource_converter(value, layout, contains_delayed_fields)
+                    })?,
+                );
             }
             if !resources.is_empty() {
                 change_set
@@ -244,5 +264,83 @@ impl TransactionDataCache {
         let err =
             PartialVMError::new(StatusCode::UNKNOWN_INVARIANT_VIOLATION_ERROR).with_message(msg);
         Err(err)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use move_core_types::{ability::AbilitySet, identifier::Identifier, value::MoveStructLayout};
+    use move_vm_types::{
+        loaded_data::{runtime_types::AbilityInfo, struct_name_indexing::StructNameIndex},
+        values::Struct,
+    };
+
+    fn struct_type(idx: usize) -> Type {
+        Type::Struct {
+            idx: StructNameIndex::new(idx),
+            ability: AbilityInfo::struct_(AbilitySet::EMPTY),
+        }
+    }
+
+    fn new_entry(name: &str, contains_delayed_fields: bool) -> DataCacheEntry {
+        let mut value = GlobalValue::none();
+        value
+            .move_to(Value::struct_(Struct::pack(vec![Value::u64(0)])))
+            .map_err(|(err, _)| err)
+            .unwrap();
+        DataCacheEntry {
+            struct_tag: StructTag {
+                address: AccountAddress::ONE,
+                module: Identifier::new("m").unwrap(),
+                name: Identifier::new(name).unwrap(),
+                type_args: vec![],
+            },
+            layout: MoveTypeLayout::Struct(MoveStructLayout::new(vec![MoveTypeLayout::U64])),
+            contains_delayed_fields,
+            value,
+        }
+    }
+
+    /// Two resources in one account fail to serialize with different errors. The reported error
+    /// must be the one of the resource with the smaller StructTag, whatever StructNameIndex each
+    /// type received (i.e., independent of module loading order on the node).
+    #[test]
+    fn effects_error_is_independent_of_struct_name_index_order() {
+        // `0x1::m::A` fails with TOO_MANY_DELAYED_FIELDS, `0x1::m::B` with VALUE_SERIALIZATION_ERROR.
+        let converter = |_: Value, _: MoveTypeLayout, contains_delayed_fields: bool| {
+            Err::<(), _>(PartialVMError::new(
+                if contains_delayed_fields {
+                    StatusCode::TOO_MANY_DELAYED_FIELDS
+                } else {
+                    StatusCode::VALUE_SERIALIZATION_ERROR
+                },
+            ))
+        };
+
+        for (a_idx, b_idx) in [(0, 1), (1, 0)] {
+            for a_first in [true, false] {
+                let mut cache = TransactionDataCache::empty();
+                let a = (struct_type(a_idx), new_entry("A", true));
+                let b = (struct_type(b_idx), new_entry("B", false));
+                let (first, second) = if a_first { (a, b) } else { (b, a) };
+                cache
+                    .insert_resource(AccountAddress::ONE, first.0, first.1)
+                    .unwrap();
+                cache
+                    .insert_resource(AccountAddress::ONE, second.0, second.1)
+                    .unwrap();
+
+                let err = cache.into_custom_effects(&converter).unwrap_err();
+                assert_eq!(
+                    err.major_status(),
+                    StatusCode::TOO_MANY_DELAYED_FIELDS,
+                    "A index {}, B index {}, A inserted first: {}",
+                    a_idx,
+                    b_idx,
+                    a_first
+                );
+            }
+        }
     }
 }

@@ -19,6 +19,7 @@ mod common;
 mod constructor_args;
 mod cryptoalgebra;
 mod dependencies;
+mod effect_order;
 mod enum_upgrade;
 mod enum_variant_count;
 mod enum_variant_tag_serialization;

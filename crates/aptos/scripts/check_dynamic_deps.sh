@@ -1,4 +1,4 @@
-#!/bin/sh
+#!/usr/bin/env bash
 
 # This script checks if the CLI depends on external deps that it shouldn't. We run this
 # in CI to make sure we don't accidentally reintroduce deps that would make the CLI

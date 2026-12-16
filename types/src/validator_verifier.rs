@@ -22,7 +22,10 @@ use itertools::Itertools;
 #[cfg(any(test, feature = "fuzzing"))]
 use proptest_derive::Arbitrary;
 use rayon::iter::{IndexedParallelIterator, IntoParallelIterator, ParallelIterator};
-use serde::{Deserialize, Deserializer, Serialize};
+use serde::{
+    de::{Error as DeError, SeqAccess, Visitor},
+    Deserialize, Deserializer, Serialize,
+};
 use std::{
     collections::{BTreeMap, HashMap},
     fmt,
@@ -161,6 +164,56 @@ pub struct ValidatorVerifier {
     optimistic_sig_verification: bool,
 }
 
+/// Upper bound on the number of validators accepted when deserializing a `ValidatorVerifier`.
+/// Each `ValidatorConsensusInfo` eagerly decompresses a BLS12-381 G1 public key at decode time, so
+/// an unbounded length prefix lets a single message force hundreds of thousands of decompressions
+/// (tens of seconds of CPU). The real validator set is tiny (tens); 65536 is far above any
+/// legitimate set yet bounds the work. Partial backport of aptos-core #20426.
+pub(crate) const MAX_VALIDATOR_SET_SIZE: usize = 65536;
+
+/// Deserializes a `Vec<T>` of validator entries, rejecting a length prefix above
+/// `MAX_VALIDATOR_SET_SIZE` BEFORE any element (and thus any G1 decompression) is decoded.
+pub(crate) fn deserialize_bounded_vec<'de, D, T>(deserializer: D) -> Result<Vec<T>, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    struct BoundedVecVisitor<T>(std::marker::PhantomData<T>);
+
+    impl<'de, T: Deserialize<'de>> Visitor<'de> for BoundedVecVisitor<T> {
+        type Value = Vec<T>;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+            f.write_str("a bounded sequence of validator entries")
+        }
+
+        fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+            // BCS reports the exact length prefix as the size hint.
+            let len = seq.size_hint().unwrap_or(0);
+            if len > MAX_VALIDATOR_SET_SIZE {
+                return Err(A::Error::custom(format!(
+                    "validator set size {} exceeds maximum {}",
+                    len, MAX_VALIDATOR_SET_SIZE
+                )));
+            }
+            let mut items = Vec::with_capacity(len);
+            // Backstop for deserializers without a size hint: stop before decoding element MAX+1.
+            while items.len() < MAX_VALIDATOR_SET_SIZE {
+                match seq.next_element()? {
+                    Some(item) => items.push(item),
+                    None => return Ok(items),
+                }
+            }
+            if seq.next_element::<serde::de::IgnoredAny>()?.is_some() {
+                return Err(A::Error::custom("validator set too large"));
+            }
+            Ok(items)
+        }
+    }
+
+    deserializer.deserialize_seq(BoundedVecVisitor(std::marker::PhantomData))
+}
+
 /// Reconstruct fields from the raw data upon deserialization.
 impl<'de> Deserialize<'de> for ValidatorVerifier {
     fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
@@ -170,6 +223,7 @@ impl<'de> Deserialize<'de> for ValidatorVerifier {
         #[derive(Deserialize)]
         #[serde(rename = "ValidatorVerifier")]
         struct RawValidatorVerifier {
+            #[serde(deserialize_with = "deserialize_bounded_vec")]
             validator_infos: Vec<ValidatorConsensusInfo>,
         }
 
@@ -665,14 +719,17 @@ pub fn random_validator_verifier_with_voting_power(
         ));
         signers.push(random_signer);
     }
-    (signers, match custom_voting_power_quorum {
-        Some(custom_voting_power_quorum) => ValidatorVerifier::new_with_quorum_voting_power(
-            validator_infos,
-            custom_voting_power_quorum,
-        )
-        .expect("Unable to create testing validator verifier"),
-        None => ValidatorVerifier::new(validator_infos),
-    })
+    (
+        signers,
+        match custom_voting_power_quorum {
+            Some(custom_voting_power_quorum) => ValidatorVerifier::new_with_quorum_voting_power(
+                validator_infos,
+                custom_voting_power_quorum,
+            )
+            .expect("Unable to create testing validator verifier"),
+            None => ValidatorVerifier::new(validator_infos),
+        },
+    )
 }
 
 #[cfg(test)]
@@ -682,6 +739,33 @@ mod tests {
     use aptos_crypto::test_utils::{TestAptosCrypto, TEST_SEED};
     use proptest::{collection::vec, prelude::*};
     use std::collections::BTreeMap;
+
+    #[test]
+    fn test_oversized_validator_set_rejected_before_decoding() {
+        // Length prefix claims MAX+1 entries but carries no entry bytes: must fail on the bound,
+        // not on running out of input.
+        let mut bytes = vec![];
+        let mut n = MAX_VALIDATOR_SET_SIZE + 1;
+        while n >= 0x80 {
+            bytes.push((n & 0x7f) as u8 | 0x80);
+            n >>= 7;
+        }
+        bytes.push(n as u8);
+        let err = bcs::from_bytes::<ValidatorVerifier>(&bytes).unwrap_err();
+        assert!(err.to_string().contains("exceeds maximum"), "{}", err);
+    }
+
+    #[test]
+    fn test_normal_validator_set_roundtrips() {
+        let signers: Vec<_> = (0..4).map(ValidatorSigner::from_int).collect();
+        let infos = signers
+            .iter()
+            .map(|s| ValidatorConsensusInfo::new(s.author(), s.public_key(), 1))
+            .collect();
+        let v = ValidatorVerifier::new(infos);
+        let back: ValidatorVerifier = bcs::from_bytes(&bcs::to_bytes(&v).unwrap()).unwrap();
+        assert_eq!(v, back);
+    }
 
     #[test]
     fn test_check_voting_power() {

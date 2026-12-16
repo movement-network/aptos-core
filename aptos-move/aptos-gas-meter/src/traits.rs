@@ -201,6 +201,12 @@ pub trait AptosGasMeter: MoveGasMeter {
         Ok(total_refund)
     }
 
+    /// Whether `METER_VALUE_GRAPH_TRAVERSALS` (flag 226) is on for this meter.
+    ///
+    /// Required, with no default: a wrapper must answer from the meter it wraps, so that every
+    /// layer of a meter stack agrees on the flag.
+    fn meters_value_graph_traversals(&self) -> bool;
+
     // Below are getters reexported from the gas algebra.
     // Gas meter instances should not reimplement these themselves.
 

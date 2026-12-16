@@ -24,8 +24,11 @@ use move_core_types::{
     vm_status::StatusCode,
 };
 use move_vm_types::{
-    gas::NativeGasMeter, loaded_data::runtime_types::Type, natives::function::NativeResult,
-    resolver::ResourceResolver, values::Value,
+    gas::NativeGasMeter,
+    loaded_data::runtime_types::Type,
+    natives::function::NativeResult,
+    resolver::ResourceResolver,
+    values::{GlobalValue, Value},
 };
 use std::{
     collections::{HashMap, VecDeque},
@@ -137,30 +140,32 @@ impl<'b, 'c> NativeContext<'_, 'b, 'c> {
             .debug_print_stack_trace(buf, self.module_storage.runtime_environment())
     }
 
-    pub fn exists_at(
+    /// Loads resource from global storage for immutable borrow.
+    /// Returns the value and the number of bytes loaded.
+    pub fn load_resource(
         &mut self,
         address: AccountAddress,
         ty: &Type,
-    ) -> PartialVMResult<(bool, Option<NumBytes>)> {
+    ) -> PartialVMResult<(&GlobalValue, Option<NumBytes>)> {
         // TODO(#16516):
         //   Propagate exists call all the way to resolver, because we can implement the check more
         //   efficiently, without the need to actually load bytes, deserialize the value and cache
         //   it in the data cache.
-        Ok(if !self.data_store.contains_resource(&address, ty) {
+        let bytes_loaded = if !self.data_store.contains_resource(&address, ty) {
             let (entry, bytes_loaded) = TransactionDataCache::create_data_cache_entry(
                 self.module_storage,
                 self.resource_resolver,
                 &address,
                 ty,
             )?;
-            let exists = entry.value().exists()?;
             self.data_store
                 .insert_resource(address, ty.clone(), entry)?;
-            (exists, Some(bytes_loaded))
+            Some(bytes_loaded)
         } else {
-            let exists = self.data_store.get_resource_mut(&address, ty)?.exists()?;
-            (exists, None)
-        })
+            None
+        };
+        let gv = self.data_store.get_resource_mut(&address, ty)?;
+        Ok((&*gv, bytes_loaded))
     }
 
     pub fn type_to_type_tag(&self, ty: &Type) -> PartialVMResult<TypeTag> {

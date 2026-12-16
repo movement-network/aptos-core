@@ -10,6 +10,7 @@ use aptos_vm_types::module_and_script_storage::module_storage::AptosModuleStorag
 use move_binary_format::errors::{PartialVMError, PartialVMResult};
 use move_core_types::{identifier::IdentStr, vm_status::StatusCode};
 use move_vm_runtime::LoadedFunction;
+use move_vm_types::gas::GasMeter;
 
 /// Based on the function attributes in the module metadata, determine whether a
 /// function is a view function.
@@ -37,6 +38,8 @@ pub(crate) fn validate_view_function(
     func: &LoadedFunction,
     module_metadata: Option<&RuntimeModuleMetadataV1>,
     struct_constructors_feature: bool,
+    gas_meter: &mut impl GasMeter,
+    meter_construction: bool,
 ) -> PartialVMResult<Vec<Vec<u8>>> {
     // Must be marked as view function.
     let is_view = determine_is_view(module_metadata, fun_name);
@@ -64,6 +67,8 @@ pub(crate) fn validate_view_function(
         func.ty_args(),
         allowed_structs,
         true,
+        gas_meter,
+        meter_construction,
     )
     .map_err(|e| PartialVMError::new(e.status_code()))?;
     Ok(args)

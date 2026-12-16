@@ -100,6 +100,9 @@ impl AptosVM {
             false,
             gas_meter_balance.into(),
             &NoopBlockSynchronizationKillSwitch {},
+            self.features().is_enabled(
+                aptos_types::on_chain_config::FeatureFlag::METER_VALUE_GRAPH_TRAVERSALS,
+            ),
         );
 
         let change_set_configs = &self

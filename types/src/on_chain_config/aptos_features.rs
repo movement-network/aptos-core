@@ -149,6 +149,12 @@ pub enum FeatureFlag {
     /// compiler-generated abort codes (e.g. `UNSPECIFIED_ABORT_CODE`) against
     /// user-defined error constants whose lower bits happen to coincide.
     EXTRACT_ABORT_INFO_EXACT_MATCH = 225,
+    /// Charge `bcs::to_bytes` and `bcs::serialized_size` per input value node
+    /// instead of only per output byte, and charge execution gas per value node
+    /// for values deserialized by resource loads, `util::from_bytes`, the table
+    /// natives and `object::exists_at`. Not a default: governance enables it once
+    /// every validator runs a binary that has the charge.
+    METER_VALUE_GRAPH_TRAVERSALS = 226,
 }
 
 impl FeatureFlag {
@@ -492,6 +498,15 @@ mod test {
             ],
             features.into_flag_vec()
         );
+    }
+
+    #[test]
+    fn test_meter_value_graph_traversals_is_not_a_default() {
+        // The charge changes gas, so it must stay off until governance enables it after
+        // every validator runs a binary that has it.
+        let flag = FeatureFlag::METER_VALUE_GRAPH_TRAVERSALS;
+        assert!(!FeatureFlag::default_features().contains(&flag));
+        assert!(!Features::default().is_enabled(flag));
     }
 
     #[test]

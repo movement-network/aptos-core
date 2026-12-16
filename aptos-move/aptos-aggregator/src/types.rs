@@ -226,3 +226,58 @@ pub enum ReadPosition {
     BeforeCurrentTxn,
     AfterCurrentTxn,
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use aptos_types::delayed_fields::{
+        calculate_width_for_constant_string, calculate_width_for_integer_embedded_string,
+    };
+    use move_core_types::value::IdentifierMappingKind as K;
+
+    /// The flag-226 traversal charge (`AbstractValueSizeGasParameters::abstract_value_size_for_traversal`)
+    /// tells the kind of a delayed field from its serialized width alone: 8 is a `u64`, 16 is a
+    /// `u128` and anything else is a derived string. This pins the facts that make that sound, so
+    /// a change to the width formulas fails here instead of silently changing the charge.
+    #[test]
+    fn delayed_field_widths_identify_their_kind() {
+        // Numeric delayed fields get their width from their layout.
+        for kind in [K::Aggregator, K::Snapshot] {
+            let (_, width) =
+                DelayedFieldValue::try_from_move_value(&MoveTypeLayout::U64, Value::u64(1), &kind)
+                    .unwrap();
+            assert_eq!(width, 8);
+            let (_, width) = DelayedFieldValue::try_from_move_value(
+                &MoveTypeLayout::U128,
+                Value::u128(1),
+                &kind,
+            )
+            .unwrap();
+            assert_eq!(width, 16);
+        }
+
+        // Every derived string is at least 22 bytes wide (u64::MAX has 20 digits, plus the two
+        // length prefixes), whichever way its width is computed.
+        let mut min_width = usize::MAX;
+        // DERIVED_STRING_INPUT_MAX_LENGTH is 1024; the concat formula adds up to 20 digits.
+        for len in 0..=1044 {
+            let width = calculate_width_for_constant_string(len);
+            min_width = min_width.min(width);
+            // A derived string built at that width reads back with the same width, which is
+            // how the width of a value read from storage is recovered.
+            let value = bytes_and_width_to_derived_string_struct(vec![b'a'; len], width).unwrap();
+            let (bytes, read_width) =
+                derived_string_struct_to_bytes_and_length(value.value_as::<Struct>().unwrap())
+                    .unwrap();
+            assert_eq!((bytes.len(), read_width as usize), (len, width));
+            for numeric_width in [8, 16] {
+                let id = DelayedFieldID::new_with_width(1, numeric_width);
+                min_width =
+                    min_width.min(calculate_width_for_integer_embedded_string(len, id).unwrap());
+            }
+        }
+        assert_eq!(min_width, 22);
+        assert_eq!(calculate_width_for_constant_string(0), 22);
+        assert!(min_width > 16);
+    }
+}

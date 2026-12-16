@@ -65,6 +65,22 @@ where
         }
     }
 
+    /// Size of a value entering or leaving a vector slot, for the vector hooks.
+    ///
+    /// Under `METER_VALUE_GRAPH_TRAVERSALS`, a delayed-field ID in a slot is sized as the
+    /// whole-value walks size it, so that block execution (IDs) accounts for a slot the same way
+    /// as the load and drop of the whole vector, and leaves no quota debt that plain execution
+    /// (the plain struct) does not have. Everything else, and every flag-off execution, keeps
+    /// the packed size.
+    fn vector_slot_size(&self, val: impl ValueView) -> PartialVMResult<AbstractValueSize> {
+        let abs_val = &self.vm_gas_params().misc.abs_val;
+        if self.meters_value_graph_traversals() {
+            abs_val.abstract_packed_size_delayed_as_slot(val)
+        } else {
+            abs_val.abstract_packed_size(val)
+        }
+    }
+
     #[inline]
     fn release_heap_memory(&mut self, amount: AbstractValueSize) {
         if self.feature_version() >= 3 {
@@ -442,13 +458,7 @@ where
         self.use_heap_memory(
             args.clone()
                 .try_fold(AbstractValueSize::zero(), |acc, val| {
-                    Ok::<_, PartialVMError>(
-                        acc + self
-                            .vm_gas_params()
-                            .misc
-                            .abs_val
-                            .abstract_packed_size(val)?,
-                    )
+                    Ok::<_, PartialVMError>(acc + self.vector_slot_size(val)?)
                 })?,
         )?;
 
@@ -462,18 +472,13 @@ where
         expect_num_elements: NumArgs,
         elems: impl ExactSizeIterator<Item = impl ValueView> + Clone,
     ) -> PartialVMResult<()> {
-        self.release_heap_memory(elems.clone().try_fold(
-            AbstractValueSize::zero(),
-            |acc, val| {
-                Ok::<_, PartialVMError>(
-                    acc + self
-                        .vm_gas_params()
-                        .misc
-                        .abs_val
-                        .abstract_packed_size(val)?,
-                )
-            },
-        )?);
+        self.release_heap_memory(
+            elems
+                .clone()
+                .try_fold(AbstractValueSize::zero(), |acc, val| {
+                    Ok::<_, PartialVMError>(acc + self.vector_slot_size(val)?)
+                })?,
+        );
 
         self.base.charge_vec_unpack(ty, expect_num_elements, elems)
     }
@@ -484,12 +489,7 @@ where
         ty: impl TypeView,
         val: impl ValueView,
     ) -> PartialVMResult<()> {
-        self.use_heap_memory(
-            self.vm_gas_params()
-                .misc
-                .abs_val
-                .abstract_packed_size(&val)?,
-        )?;
+        self.use_heap_memory(self.vector_slot_size(&val)?)?;
 
         self.base.charge_vec_push_back(ty, val)
     }
@@ -501,12 +501,7 @@ where
         val: Option<impl ValueView>,
     ) -> PartialVMResult<()> {
         if let Some(val) = &val {
-            self.release_heap_memory(
-                self.vm_gas_params()
-                    .misc
-                    .abs_val
-                    .abstract_packed_size(val)?,
-            );
+            self.release_heap_memory(self.vector_slot_size(val)?);
         }
 
         self.base.charge_vec_pop_back(ty, val)
@@ -541,6 +536,8 @@ where
 
     delegate! {
         fn algebra(&self) -> &Self::Algebra;
+
+        fn meters_value_graph_traversals(&self) -> bool;
     }
 
     delegate_mut! {

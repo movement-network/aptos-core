@@ -1148,6 +1148,8 @@ impl FakeExecutor {
                         false,
                         1_000_000_000_000_000.into(),
                         &NoopBlockSynchronizationKillSwitch {},
+                        env.features()
+                            .is_enabled(FeatureFlag::METER_VALUE_GRAPH_TRAVERSALS),
                     )),
                     None,
                 ),
@@ -1251,17 +1253,21 @@ impl FakeExecutor {
                 &fun_name,
                 type_params,
                 args,
-                &mut StandardGasMeter::new(CalibrationAlgebra {
-                    base: StandardGasAlgebra::new(
-                        env.gas_feature_version(),
-                        env.gas_params().as_ref().unwrap().vm.clone(),
-                        env.storage_gas_params().as_ref().unwrap().clone(),
-                        false,
-                        10_000_000_000_000,
-                        &NoopBlockSynchronizationKillSwitch {},
-                    ),
-                    shared_buffer: Arc::clone(&a1),
-                }),
+                &mut StandardGasMeter::new(
+                    CalibrationAlgebra {
+                        base: StandardGasAlgebra::new(
+                            env.gas_feature_version(),
+                            env.gas_params().as_ref().unwrap().vm.clone(),
+                            env.storage_gas_params().as_ref().unwrap().clone(),
+                            false,
+                            10_000_000_000_000,
+                            &NoopBlockSynchronizationKillSwitch {},
+                        ),
+                        shared_buffer: Arc::clone(&a1),
+                    },
+                    env.features()
+                        .is_enabled(FeatureFlag::METER_VALUE_GRAPH_TRAVERSALS),
+                ),
                 &mut TraversalContext::new(&storage),
                 &module_storage,
             );

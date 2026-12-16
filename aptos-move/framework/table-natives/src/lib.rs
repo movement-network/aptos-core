@@ -10,12 +10,13 @@
 //! See [`Table.move`](../sources/Table.move) for language use.
 //! See [`README.md`](../README.md) for integration into an adapter.
 
-use aptos_gas_schedule::gas_params::natives::table::*;
+use aptos_gas_algebra::AbstractValueSize;
+use aptos_gas_schedule::{gas_params::natives::table::*, AbstractValueSizeGasParameters};
 use aptos_native_interface::{
     safely_pop_arg, RawSafeNative, SafeNativeBuilder, SafeNativeContext, SafeNativeError,
     SafeNativeResult,
 };
-use aptos_types::on_chain_config::TimedFeatureFlag;
+use aptos_types::on_chain_config::{FeatureFlag, TimedFeatureFlag};
 use better_any::{Tid, TidAble};
 use bytes::Bytes;
 use move_binary_format::errors::{PartialVMError, PartialVMResult};
@@ -296,10 +297,53 @@ pub fn table_natives(
     })
 }
 
+/// Computes the heap memory usage and, when value-node traversal metering is enabled,
+/// the abstract value size of a just-loaded table entry. Returns `None` when memory
+/// double counting is fixed and nothing was loaded (the value is already accounted for
+/// elsewhere). The value size is only `Some` when `charge_value_traversal` is set and the
+/// entry was actually loaded, so a cache hit is never traversal-charged twice.
+fn compute_mem_usage(
+    gv: &GlobalValue,
+    abs_val_gas_params: &AbstractValueSizeGasParameters,
+    gas_feature_version: u64,
+    fix_memory_double_counting: bool,
+    loaded: Option<Option<NumBytes>>,
+    charge_value_traversal: bool,
+) -> PartialVMResult<Option<(u64, Option<AbstractValueSize>)>> {
+    if !fix_memory_double_counting || loaded.is_some() {
+        gv.view()
+            .map(|val| {
+                // The heap accounting is the legacy one and is not changed by the flag.
+                let heap_size = abs_val_gas_params.abstract_heap_size(&val, gas_feature_version)?;
+                // The traversal charge sizes the logical value, the same in every environment.
+                let traversal_size = if charge_value_traversal && loaded.is_some() {
+                    Some(
+                        abs_val_gas_params
+                            .abstract_value_size_for_traversal(&val, gas_feature_version)?,
+                    )
+                } else {
+                    None
+                };
+                Ok::<_, PartialVMError>((u64::from(heap_size), traversal_size))
+            })
+            .transpose()
+    } else {
+        Ok(None)
+    }
+}
+
 fn charge_load_cost(
     context: &mut SafeNativeContext,
     loaded: Option<Option<NumBytes>>,
+    mem_usage: Option<(u64, Option<AbstractValueSize>)>,
 ) -> SafeNativeResult<()> {
+    if let Some((amount, val_size)) = mem_usage {
+        context.use_heap_memory(amount)?;
+        if let Some(val_size) = val_size {
+            context.charge_value_traversal(val_size)?;
+        }
+    }
+
     context.charge(COMMON_LOAD_BASE_LEGACY)?;
 
     match loaded {
@@ -357,6 +401,35 @@ fn native_new_table_handle(
     Ok(smallvec![Value::address(handle)])
 }
 
+/// Under flag 226, charges the traversal of the owned key, once per attempted key
+/// serialization. It is independent of the cache, of a missing key and of a duplicate key.
+///
+/// The charge comes after the operation's base charge and after the table handle and the key and
+/// value layouts are resolved, immediately before the key is serialized, so an operation that
+/// cannot even build its layouts pays nothing for a key it never serializes. The table is
+/// resolved in a scope of its own because the extension borrow cannot be held across a gas
+/// charge; the caller's later lookup finds the entry that this one created.
+fn charge_key_traversal(
+    context: &mut SafeNativeContext,
+    handle: TableHandle,
+    ty_args: &[Type],
+    key: &Value,
+) -> SafeNativeResult<()> {
+    if context
+        .get_feature_flags()
+        .is_enabled(FeatureFlag::METER_VALUE_GRAPH_TRAVERSALS)
+    {
+        {
+            let table_context = context.extensions().get::<NativeTableContext>();
+            let mut table_data = table_context.table_data.borrow_mut();
+            table_data.get_or_create_table(context, handle, &ty_args[0], &ty_args[2])?;
+        }
+        let size = context.abs_val_traversal_size(key)?;
+        context.charge_value_traversal(size)?;
+    }
+    Ok(())
+}
+
 fn native_add_box(
     context: &mut SafeNativeContext,
     ty_args: Vec<Type>,
@@ -368,14 +441,18 @@ fn native_add_box(
     context.charge(ADD_BOX_BASE)?;
     let fix_memory_double_counting =
         context.timed_feature_enabled(TimedFeatureFlag::FixTableNativesMemoryDoubleCounting);
-
-    let function_value_extension = context.function_value_extension();
-    let table_context = context.extensions().get::<NativeTableContext>();
-    let mut table_data = table_context.table_data.borrow_mut();
+    let charge_value_traversal = context
+        .get_feature_flags()
+        .is_enabled(FeatureFlag::METER_VALUE_GRAPH_TRAVERSALS);
 
     let val = args.pop_back().unwrap();
     let key = args.pop_back().unwrap();
     let handle = get_table_handle(&safely_pop_arg!(args, StructRef))?;
+    charge_key_traversal(context, handle, &ty_args, &key)?;
+
+    let function_value_extension = context.function_value_extension();
+    let table_context = context.extensions().get::<NativeTableContext>();
+    let mut table_data = table_context.table_data.borrow_mut();
 
     let table = table_data.get_or_create_table(context, handle, &ty_args[0], &ty_args[2])?;
 
@@ -384,18 +461,14 @@ fn native_add_box(
 
     let (gv, loaded) =
         table.get_or_create_global_value(&function_value_extension, table_context, key_bytes)?;
-    let mem_usage = if !fix_memory_double_counting || loaded.is_some() {
-        gv.view()
-            .map(|val| {
-                context
-                    .abs_val_gas_params()
-                    .abstract_heap_size(&val, context.gas_feature_version())
-                    .map(u64::from)
-            })
-            .transpose()?
-    } else {
-        None
-    };
+    let mem_usage = compute_mem_usage(
+        gv,
+        context.abs_val_gas_params(),
+        context.gas_feature_version(),
+        fix_memory_double_counting,
+        loaded,
+        charge_value_traversal,
+    )?;
 
     let res = match gv.move_to(val) {
         Ok(_) => Ok(smallvec![]),
@@ -408,10 +481,7 @@ fn native_add_box(
 
     // TODO(Gas): Figure out a way to charge this earlier.
     context.charge(key_cost)?;
-    if let Some(amount) = mem_usage {
-        context.use_heap_memory(amount)?;
-    }
-    charge_load_cost(context, loaded)?;
+    charge_load_cost(context, loaded, mem_usage)?;
 
     res
 }
@@ -426,13 +496,17 @@ fn native_borrow_box(
 
     context.charge(BORROW_BOX_BASE)?;
     let fix_memory_double_counting = context.timed_feature_enabled(TimedFeatureFlag::FixTableNativesMemoryDoubleCounting);
+    let charge_value_traversal = context
+        .get_feature_flags()
+        .is_enabled(FeatureFlag::METER_VALUE_GRAPH_TRAVERSALS);
+
+    let key = args.pop_back().unwrap();
+    let handle = get_table_handle(&safely_pop_arg!(args, StructRef))?;
+    charge_key_traversal(context, handle, &ty_args, &key)?;
 
     let function_value_extension = context.function_value_extension();
     let table_context = context.extensions().get::<NativeTableContext>();
     let mut table_data = table_context.table_data.borrow_mut();
-
-    let key = args.pop_back().unwrap();
-    let handle = get_table_handle(&safely_pop_arg!(args, StructRef))?;
 
     let table = table_data.get_or_create_table(context, handle, &ty_args[0], &ty_args[2])?;
 
@@ -441,18 +515,14 @@ fn native_borrow_box(
 
     let (gv, loaded) =
         table.get_or_create_global_value(&function_value_extension, table_context, key_bytes)?;
-    let mem_usage = if !fix_memory_double_counting || loaded.is_some() {
-        gv.view()
-            .map(|val| {
-                context
-                    .abs_val_gas_params()
-                    .abstract_heap_size(&val, context.gas_feature_version())
-                    .map(u64::from)
-            })
-            .transpose()?
-    } else {
-        None
-    };
+    let mem_usage = compute_mem_usage(
+        gv,
+        context.abs_val_gas_params(),
+        context.gas_feature_version(),
+        fix_memory_double_counting,
+        loaded,
+        charge_value_traversal,
+    )?;
 
     let res = match gv.borrow_global() {
         Ok(ref_val) => Ok(smallvec![ref_val]),
@@ -465,10 +535,7 @@ fn native_borrow_box(
 
     // TODO(Gas): Figure out a way to charge this earlier.
     context.charge(key_cost)?;
-    if let Some(amount) = mem_usage {
-        context.use_heap_memory(amount)?;
-    }
-    charge_load_cost(context, loaded)?;
+    charge_load_cost(context, loaded, mem_usage)?;
 
     res
 }
@@ -484,13 +551,17 @@ fn native_contains_box(
     context.charge(CONTAINS_BOX_BASE)?;
     let fix_memory_double_counting =
         context.timed_feature_enabled(TimedFeatureFlag::FixTableNativesMemoryDoubleCounting);
+    let charge_value_traversal = context
+        .get_feature_flags()
+        .is_enabled(FeatureFlag::METER_VALUE_GRAPH_TRAVERSALS);
+
+    let key = args.pop_back().unwrap();
+    let handle = get_table_handle(&safely_pop_arg!(args, StructRef))?;
+    charge_key_traversal(context, handle, &ty_args, &key)?;
 
     let function_value_extension = context.function_value_extension();
     let table_context = context.extensions().get::<NativeTableContext>();
     let mut table_data = table_context.table_data.borrow_mut();
-
-    let key = args.pop_back().unwrap();
-    let handle = get_table_handle(&safely_pop_arg!(args, StructRef))?;
 
     let table = table_data.get_or_create_table(context, handle, &ty_args[0], &ty_args[2])?;
 
@@ -499,28 +570,21 @@ fn native_contains_box(
 
     let (gv, loaded) =
         table.get_or_create_global_value(&function_value_extension, table_context, key_bytes)?;
-    let mem_usage = if !fix_memory_double_counting || loaded.is_some() {
-        gv.view()
-            .map(|val| {
-                context
-                    .abs_val_gas_params()
-                    .abstract_heap_size(&val, context.gas_feature_version())
-                    .map(u64::from)
-            })
-            .transpose()?
-    } else {
-        None
-    };
+    let mem_usage = compute_mem_usage(
+        gv,
+        context.abs_val_gas_params(),
+        context.gas_feature_version(),
+        fix_memory_double_counting,
+        loaded,
+        charge_value_traversal,
+    )?;
     let exists = Value::bool(gv.exists()?);
 
     drop(table_data);
 
     // TODO(Gas): Figure out a way to charge this earlier.
     context.charge(key_cost)?;
-    if let Some(amount) = mem_usage {
-        context.use_heap_memory(amount)?;
-    }
-    charge_load_cost(context, loaded)?;
+    charge_load_cost(context, loaded, mem_usage)?;
 
     Ok(smallvec![exists])
 }
@@ -536,13 +600,17 @@ fn native_remove_box(
     context.charge(REMOVE_BOX_BASE)?;
     let fix_memory_double_counting =
         context.timed_feature_enabled(TimedFeatureFlag::FixTableNativesMemoryDoubleCounting);
+    let charge_value_traversal = context
+        .get_feature_flags()
+        .is_enabled(FeatureFlag::METER_VALUE_GRAPH_TRAVERSALS);
+
+    let key = args.pop_back().unwrap();
+    let handle = get_table_handle(&safely_pop_arg!(args, StructRef))?;
+    charge_key_traversal(context, handle, &ty_args, &key)?;
 
     let function_value_extension = context.function_value_extension();
     let table_context = context.extensions().get::<NativeTableContext>();
     let mut table_data = table_context.table_data.borrow_mut();
-
-    let key = args.pop_back().unwrap();
-    let handle = get_table_handle(&safely_pop_arg!(args, StructRef))?;
 
     let table = table_data.get_or_create_table(context, handle, &ty_args[0], &ty_args[2])?;
 
@@ -551,18 +619,14 @@ fn native_remove_box(
 
     let (gv, loaded) =
         table.get_or_create_global_value(&function_value_extension, table_context, key_bytes)?;
-    let mem_usage = if !fix_memory_double_counting || loaded.is_some() {
-        gv.view()
-            .map(|val| {
-                context
-                    .abs_val_gas_params()
-                    .abstract_heap_size(&val, context.gas_feature_version())
-                    .map(u64::from)
-            })
-            .transpose()?
-    } else {
-        None
-    };
+    let mem_usage = compute_mem_usage(
+        gv,
+        context.abs_val_gas_params(),
+        context.gas_feature_version(),
+        fix_memory_double_counting,
+        loaded,
+        charge_value_traversal,
+    )?;
 
     let res = match gv.move_from() {
         Ok(val) => Ok(smallvec![val]),
@@ -575,10 +639,7 @@ fn native_remove_box(
 
     // TODO(Gas): Figure out a way to charge this earlier.
     context.charge(key_cost)?;
-    if let Some(amount) = mem_usage {
-        context.use_heap_memory(amount)?;
-    }
-    charge_load_cost(context, loaded)?;
+    charge_load_cost(context, loaded, mem_usage)?;
 
     res
 }
@@ -686,4 +747,28 @@ fn deserialize_value(
 
 fn partial_extension_error(msg: impl ToString) -> PartialVMError {
     PartialVMError::new(StatusCode::VM_EXTENSION_ERROR).with_message(msg.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use aptos_gas_schedule::{InitialGasSchedule, LATEST_GAS_FEATURE_VERSION};
+    use move_vm_types::values::Struct;
+
+    #[test]
+    fn test_compute_mem_usage_charges_traversal_only_on_load() {
+        let gv = GlobalValue::cached(Value::struct_(Struct::pack(vec![Value::u64(1)]))).unwrap();
+        let params = AbstractValueSizeGasParameters::initial();
+        let v = LATEST_GAS_FEATURE_VERSION;
+        let usage = |fix, loaded| compute_mem_usage(&gv, &params, v, fix, loaded, true).unwrap();
+
+        // A load charges heap memory and the traversal, with or without the fix.
+        let loaded = Some(Some(NumBytes::new(8)));
+        assert!(usage(true, loaded).unwrap().1.is_some());
+        assert!(usage(false, loaded).unwrap().1.is_some());
+        // A cache hit without the fix charges heap memory again, but not the traversal.
+        assert!(usage(false, None).unwrap().1.is_none());
+        // A cache hit with the fix charges nothing.
+        assert!(usage(true, None).is_none());
+    }
 }

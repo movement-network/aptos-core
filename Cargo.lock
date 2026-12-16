@@ -1953,6 +1953,7 @@ version = "0.1.0"
 dependencies = [
  "aptos-gas-algebra",
  "aptos-global-constants",
+ "move-binary-format",
  "move-core-types",
  "move-vm-types",
  "paste",
@@ -4104,6 +4105,7 @@ dependencies = [
 name = "aptos-table-natives"
 version = "0.1.0"
 dependencies = [
+ "aptos-gas-algebra",
  "aptos-gas-schedule",
  "aptos-native-interface",
  "aptos-types",

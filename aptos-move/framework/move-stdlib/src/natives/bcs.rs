@@ -10,6 +10,7 @@ use aptos_native_interface::{
     safely_pop_arg, RawSafeNative, SafeNativeBuilder, SafeNativeContext, SafeNativeError,
     SafeNativeResult,
 };
+use aptos_types::on_chain_config::FeatureFlag;
 use move_core_types::{
     account_address::AccountAddress,
     gas_algebra::{NumBytes, NumTypeNodes},
@@ -52,7 +53,21 @@ fn native_to_bytes(
     debug_assert!(ty_args.len() == 1);
     debug_assert!(args.len() == 1);
 
-    let ref_to_val = safely_pop_arg!(args, Reference);
+    let reference_value = safely_pop_arg!(args);
+
+    // Charge for the value traversal before (read_ref's deep copy, later
+    // serialization traversal and drop).
+    if context
+        .get_feature_flags()
+        .is_enabled(FeatureFlag::METER_VALUE_GRAPH_TRAVERSALS)
+    {
+        let size = context.abs_val_traversal_size_dereferenced(&reference_value)?;
+        context.charge_value_traversal(size)?;
+    }
+
+    let ref_to_val = reference_value
+        .value_as::<Reference>()
+        .map_err(SafeNativeError::InvariantViolation)?;
     let arg_type = ty_args.pop().unwrap();
 
     let layout = match context.type_to_type_layout(&arg_type) {
@@ -109,7 +124,21 @@ fn native_serialized_size(
 
     context.charge(BCS_SERIALIZED_SIZE_BASE)?;
 
-    let reference = safely_pop_arg!(args, Reference);
+    let reference_value = safely_pop_arg!(args);
+
+    // Charge for the value traversal before (read_ref's deep copy, later
+    // serialization traversal and drop).
+    if context
+        .get_feature_flags()
+        .is_enabled(FeatureFlag::METER_VALUE_GRAPH_TRAVERSALS)
+    {
+        let size = context.abs_val_traversal_size_dereferenced(&reference_value)?;
+        context.charge_value_traversal(size)?;
+    }
+
+    let reference = reference_value
+        .value_as::<Reference>()
+        .map_err(SafeNativeError::InvariantViolation)?;
     let ty = ty_args.pop().unwrap();
 
     let serialized_size = match serialized_size_impl(context, reference, &ty) {

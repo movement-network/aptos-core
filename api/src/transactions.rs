@@ -50,6 +50,9 @@ use poem_openapi::{
 };
 use std::{cmp::min, sync::Arc, time::Duration};
 
+/// Max BCS container depth of a submitted SignedTransaction, alone or in a batch.
+const MAX_SIGNED_TRANSACTION_DEPTH: usize = 16;
+
 generate_success_response!(SubmitTransactionResponse, (202, Accepted));
 
 generate_error_response!(
@@ -495,6 +498,22 @@ impl TransactionsApi {
         accept_type: AcceptType,
         data: SubmitTransactionsBatchPost,
     ) -> SubmitTransactionsBatchResult<TransactionsBatchSubmissionResult> {
+        // Verify that the batch is not too large (for JSON requests)
+        let max_transaction_batch_size = self.context.max_submit_transaction_batch_size();
+        if let SubmitTransactionsBatchPost::Json(batch_submission_request) = &data {
+            let num_submitted_transactions = batch_submission_request.0.len();
+            if num_submitted_transactions > max_transaction_batch_size {
+                return Err(SubmitTransactionError::bad_request_with_code_no_info(
+                    anyhow::anyhow!(
+                        "Submitted too many transactions: {}, while limit is {}",
+                        num_submitted_transactions,
+                        max_transaction_batch_size,
+                    ),
+                    AptosErrorCode::InvalidInput,
+                ));
+            }
+        }
+
         data.verify()
             .context("Submitted transactions invalid")
             .map_err(|err| {
@@ -509,19 +528,12 @@ impl TransactionsApi {
         }
         self.context
             .check_api_output_enabled("Submit batch transactions", &accept_type)?;
+
+        // A BCS batch is counted in get_signed_transactions_batch, right after decoding.
         let ledger_info = self.context.get_latest_ledger_info()?;
-        let signed_transactions_batch = self.get_signed_transactions_batch(&ledger_info, data)?;
-        if self.context.max_submit_transaction_batch_size() < signed_transactions_batch.len() {
-            return Err(SubmitTransactionError::bad_request_with_code(
-                format!(
-                    "Submitted too many transactions: {}, while limit is {}",
-                    signed_transactions_batch.len(),
-                    self.context.max_submit_transaction_batch_size(),
-                ),
-                AptosErrorCode::InvalidInput,
-                &ledger_info,
-            ));
-        }
+        let signed_transactions_batch =
+            self.get_signed_transactions_batch(&ledger_info, data, max_transaction_batch_size)?;
+
         self.create_batch(&accept_type, &ledger_info, signed_transactions_batch)
             .await
     }
@@ -1172,14 +1184,84 @@ impl TransactionsApi {
         Ok(())
     }
 
+    /// Checks the payload of a BCS-submitted transaction, the same way for single and
+    /// batch submissions.
+    fn validate_signed_transaction_payload(
+        ledger_info: &LedgerInfo,
+        signed_transaction: &SignedTransaction,
+    ) -> Result<(), SubmitTransactionError> {
+        match signed_transaction.payload() {
+            TransactionPayload::EntryFunction(entry_function) => {
+                TransactionsApi::validate_entry_function_payload_format(
+                    ledger_info,
+                    entry_function,
+                )?;
+            },
+            TransactionPayload::Script(script) => {
+                TransactionsApi::validate_script(ledger_info, script)?;
+            },
+            TransactionPayload::Multisig(multisig) => {
+                if let Some(payload) = &multisig.transaction_payload {
+                    match payload {
+                        MultisigTransactionPayload::EntryFunction(entry_function) => {
+                            TransactionsApi::validate_entry_function_payload_format(
+                                ledger_info,
+                                entry_function,
+                            )?;
+                        },
+                    }
+                }
+            },
+
+            // Deprecated. To avoid panics when malicios users submit this
+            // payload, return an error.
+            TransactionPayload::ModuleBundle(_) => {
+                return Err(SubmitTransactionError::bad_request_with_code(
+                    "Module bundle payload has been removed",
+                    AptosErrorCode::InvalidInput,
+                    ledger_info,
+                ))
+            },
+            TransactionPayload::Payload(TransactionPayloadInner::V1 {
+                executable,
+                extra_config,
+            }) => match executable {
+                TransactionExecutable::Script(script) => {
+                    TransactionsApi::validate_script(ledger_info, script)?;
+                    if extra_config.is_multisig() {
+                        return Err(SubmitTransactionError::bad_request_with_code(
+                            "Script transaction payload must not be a multisig transaction",
+                            AptosErrorCode::InvalidInput,
+                            ledger_info,
+                        ));
+                    }
+                },
+                TransactionExecutable::EntryFunction(entry_function) => {
+                    TransactionsApi::validate_entry_function_payload_format(
+                        ledger_info,
+                        entry_function,
+                    )?;
+                },
+                TransactionExecutable::Empty => {
+                    if !extra_config.is_multisig() {
+                        return Err(SubmitTransactionError::bad_request_with_code(
+                            "Empty transaction payload must be a multisig transaction",
+                            AptosErrorCode::InvalidInput,
+                            ledger_info,
+                        ));
+                    }
+                },
+            },
+        }
+        Ok(())
+    }
+
     /// Parses a single signed transaction
     fn get_signed_transaction(
         &self,
         ledger_info: &LedgerInfo,
         data: SubmitTransactionPost,
     ) -> Result<SignedTransaction, SubmitTransactionError> {
-        pub const MAX_SIGNED_TRANSACTION_DEPTH: usize = 16;
-
         match data {
             SubmitTransactionPost::Bcs(data) => {
                 let signed_transaction: SignedTransaction =
@@ -1192,70 +1274,10 @@ impl TransactionsApi {
                                 ledger_info,
                             )
                         })?;
-                // Verify the signed transaction
-                match signed_transaction.payload() {
-                    TransactionPayload::EntryFunction(entry_function) => {
-                        TransactionsApi::validate_entry_function_payload_format(
-                            ledger_info,
-                            entry_function,
-                        )?;
-                    },
-                    TransactionPayload::Script(script) => {
-                        TransactionsApi::validate_script(ledger_info, script)?;
-                    },
-                    TransactionPayload::Multisig(multisig) => {
-                        if let Some(payload) = &multisig.transaction_payload {
-                            match payload {
-                                MultisigTransactionPayload::EntryFunction(entry_function) => {
-                                    TransactionsApi::validate_entry_function_payload_format(
-                                        ledger_info,
-                                        entry_function,
-                                    )?;
-                                },
-                            }
-                        }
-                    },
-
-                    // Deprecated. To avoid panics when malicios users submit this
-                    // payload, return an error.
-                    TransactionPayload::ModuleBundle(_) => {
-                        return Err(SubmitTransactionError::bad_request_with_code(
-                            "Module bundle payload has been removed",
-                            AptosErrorCode::InvalidInput,
-                            ledger_info,
-                        ))
-                    },
-                    TransactionPayload::Payload(TransactionPayloadInner::V1 {
-                        executable,
-                        extra_config,
-                    }) => match executable {
-                        TransactionExecutable::Script(script) => {
-                            TransactionsApi::validate_script(ledger_info, script)?;
-                            if extra_config.is_multisig() {
-                                return Err(SubmitTransactionError::bad_request_with_code(
-                                    "Script transaction payload must not be a multisig transaction",
-                                    AptosErrorCode::InvalidInput,
-                                    ledger_info,
-                                ));
-                            }
-                        },
-                        TransactionExecutable::EntryFunction(entry_function) => {
-                            TransactionsApi::validate_entry_function_payload_format(
-                                ledger_info,
-                                entry_function,
-                            )?;
-                        },
-                        TransactionExecutable::Empty => {
-                            if !extra_config.is_multisig() {
-                                return Err(SubmitTransactionError::bad_request_with_code(
-                                    "Empty transaction payload must be a multisig transaction",
-                                    AptosErrorCode::InvalidInput,
-                                    ledger_info,
-                                ));
-                            }
-                        },
-                    },
-                }
+                TransactionsApi::validate_signed_transaction_payload(
+                    ledger_info,
+                    &signed_transaction,
+                )?;
                 // TODO: Verify script args?
 
                 Ok(signed_transaction)
@@ -1321,18 +1343,40 @@ impl TransactionsApi {
         &self,
         ledger_info: &LedgerInfo,
         data: SubmitTransactionsBatchPost,
+        max_transaction_batch_size: usize,
     ) -> Result<Vec<SignedTransaction>, SubmitTransactionError> {
         match data {
             SubmitTransactionsBatchPost::Bcs(data) => {
-                let signed_transactions = bcs::from_bytes(&data.0)
-                    .context("Failed to deserialize input into SignedTransaction")
-                    .map_err(|err| {
-                        SubmitTransactionError::bad_request_with_code(
-                            err,
-                            AptosErrorCode::InvalidInput,
-                            ledger_info,
-                        )
-                    })?;
+                // BCS counts only structs and enums toward the depth, not the Vec.
+                let signed_transactions: Vec<SignedTransaction> =
+                    bcs::from_bytes_with_limit(&data.0, MAX_SIGNED_TRANSACTION_DEPTH)
+                        .context("Failed to deserialize input into SignedTransaction")
+                        .map_err(|err| {
+                            SubmitTransactionError::bad_request_with_code(
+                                err,
+                                AptosErrorCode::InvalidInput,
+                                ledger_info,
+                            )
+                        })?;
+                // Count the batch before any per-transaction work. Decoding reads no state,
+                // and the body is already size-capped. (A JSON batch is counted up front.)
+                if signed_transactions.len() > max_transaction_batch_size {
+                    return Err(SubmitTransactionError::bad_request_with_code(
+                        format!(
+                            "Submitted too many transactions: {}, while limit is {}",
+                            signed_transactions.len(),
+                            max_transaction_batch_size,
+                        ),
+                        AptosErrorCode::InvalidInput,
+                        ledger_info,
+                    ));
+                }
+                for signed_transaction in &signed_transactions {
+                    TransactionsApi::validate_signed_transaction_payload(
+                        ledger_info,
+                        signed_transaction,
+                    )?;
+                }
                 Ok(signed_transactions)
             }
             SubmitTransactionsBatchPost::Json(data) => data

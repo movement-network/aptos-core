@@ -8,6 +8,7 @@ use crate::tests::{
     new_test_context_with_sharding_and_delayed_internal_indexer,
 };
 use aptos_api_test_context::{assert_json, current_function_name, pretty, TestContext};
+use aptos_api_types::{AsConverter, UserTransactionRequest};
 use aptos_config::config::{GasEstimationStaticOverride, NodeConfig};
 use aptos_crypto::{
     ed25519::{Ed25519PrivateKey, Ed25519Signature},
@@ -26,13 +27,25 @@ use aptos_types::{
 };
 use move_core_types::{
     identifier::Identifier,
-    language_storage::{ModuleId, TypeTag},
+    language_storage::{ModuleId, StructTag, TypeTag},
 };
 use poem_openapi::types::ParseFromJSON;
 use rand::{distributions::Alphanumeric, thread_rng, Rng};
 use serde_json::json;
 use std::{path::PathBuf, time::Duration};
 use tokio::time::sleep;
+
+fn build_submit_transaction_request(
+    context: &TestContext,
+    txn: &SignedTransaction,
+) -> UserTransactionRequest {
+    let state_view = context.latest_state_view();
+    let converter = state_view.as_converter(context.db.clone(), None);
+    let payload = converter
+        .try_into_transaction_payload(txn.payload().clone())
+        .unwrap();
+    UserTransactionRequest::from((txn, payload))
+}
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn test_deserialize_genesis_transaction() {
@@ -188,6 +201,198 @@ async fn test_post_transaction_rejected_by_mempool() {
         .post_bcs_txn("/transactions", &bcs::to_bytes(&txn2).unwrap())
         .await;
     context.check_golden_output(resp);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_post_json_batch_transactions_too_many() {
+    // Create a node config with max batch size of 1
+    let mut node_config = NodeConfig::default();
+    node_config.api.max_submit_transaction_batch_size = 1;
+
+    // Create a test context with test transactions
+    let mut context = new_test_context_with_config(current_function_name!(), node_config);
+    let account_1 = context.gen_account();
+    let account_2 = context.gen_account();
+    let transaction_1 = context.create_user_account(&account_1).await;
+    let transaction_2 = context.create_user_account(&account_2).await;
+
+    // Submit the batch request with 2 transactions and expect a 400 response
+    let transaction_request_1 =
+        serde_json::to_value(build_submit_transaction_request(&context, &transaction_1)).unwrap();
+    let transaction_request_2 =
+        serde_json::to_value(build_submit_transaction_request(&context, &transaction_2)).unwrap();
+    let response = context
+        .expect_status_code(400)
+        .post(
+            "/transactions/batch",
+            json!([transaction_request_1, transaction_request_2]),
+        )
+        .await;
+
+    // Verify the error message
+    let response_message = response["message"].as_str().unwrap();
+    assert!(response_message.contains("Submitted too many transactions: 2, while limit is 1"),);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_post_json_batch_transactions_too_many_before_verify() {
+    let mut node_config = NodeConfig::default();
+    node_config.api.max_submit_transaction_batch_size = 1;
+    let mut context = new_test_context_with_config(current_function_name!(), node_config);
+    let account = context.gen_account();
+    let transaction = context.create_user_account(&account).await;
+
+    // An expired transaction fails verification, so the size check must come first.
+    let mut transaction_request =
+        serde_json::to_value(build_submit_transaction_request(&context, &transaction)).unwrap();
+    transaction_request["expiration_timestamp_secs"] = json!("1");
+    let response = context
+        .expect_status_code(400)
+        .post(
+            "/transactions/batch",
+            json!([transaction_request.clone(), transaction_request]),
+        )
+        .await;
+
+    let response_message = response["message"].as_str().unwrap();
+    assert!(response_message.contains("Submitted too many transactions: 2, while limit is 1"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_post_bcs_batch_transactions_too_many() {
+    // Create a node config with max batch size of 2
+    let mut node_config = NodeConfig::default();
+    node_config.api.max_submit_transaction_batch_size = 2;
+
+    // Create a test context with test transactions
+    let mut context = new_test_context_with_config(current_function_name!(), node_config);
+    let account_1 = context.gen_account();
+    let account_2 = context.gen_account();
+    let account_3 = context.gen_account();
+    let transaction_1 = context.create_user_account(&account_1).await;
+    let transaction_2 = context.create_user_account(&account_2).await;
+    let transaction_3 = context.create_user_account(&account_3).await;
+
+    // Submit the batch request with 3 transactions and expect a 400 response
+    let body = bcs::to_bytes(&vec![transaction_1, transaction_2, transaction_3]).unwrap();
+    let response = context
+        .expect_status_code(400)
+        .post_bcs_txn("/transactions/batch", body)
+        .await;
+
+    // Verify the error message
+    let response_message = response["message"].as_str().unwrap();
+    assert!(response_message.contains("Submitted too many transactions: 3, while limit is 2"),);
+}
+
+/// Signs a call to an entry function named "transfer::what::what", which single submit
+/// rejects (test_get_txn_execute_failed_by_entry_function_invalid_module_name).
+/// Identifier::new checks the name but deserializing does not.
+fn sign_invalid_entry_function_name(
+    context: &TestContext,
+    account: &LocalAccount,
+) -> SignedTransaction {
+    let func: Identifier = serde_json::from_value(json!("transfer::what::what")).unwrap();
+    account.sign_with_transaction_builder(
+        context
+            .transaction_factory()
+            .entry_function(EntryFunction::new(
+                ModuleId::new(AccountAddress::ONE, Identifier::new("coin").unwrap()),
+                func,
+                vec![],
+                vec![],
+            ))
+            .expiration_timestamp_secs(u64::MAX),
+    )
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_post_bcs_batch_transactions_too_many_before_validation() {
+    let mut node_config = NodeConfig::default();
+    node_config.api.max_submit_transaction_batch_size = 1;
+    let mut context = new_test_context_with_config(current_function_name!(), node_config);
+    let account = context.gen_account();
+    let invalid_txn = sign_invalid_entry_function_name(&context, &account);
+
+    // The size check must come before the payload checks.
+    let body = bcs::to_bytes(&vec![invalid_txn.clone(), invalid_txn]).unwrap();
+    let response = context
+        .expect_status_code(400)
+        .post_bcs_txn("/transactions/batch", body)
+        .await;
+    let response_message = response["message"].as_str().unwrap();
+    assert!(
+        response_message.contains("Submitted too many transactions: 2, while limit is 1"),
+        "{response_message}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_post_bcs_batch_rejects_invalid_entry_function_name() {
+    let mut context = new_test_context(current_function_name!());
+    let account = context.gen_account();
+    let valid_txn = context.create_user_account(&account).await;
+
+    let invalid_txn = sign_invalid_entry_function_name(&context, &account);
+    let resp = context
+        .expect_status_code(400)
+        .post_bcs_txn("/transactions", bcs::to_bytes(&invalid_txn).unwrap())
+        .await;
+    let message = resp["message"].as_str().unwrap().to_owned();
+    assert!(message.contains("Transaction entry function name invalid"));
+
+    // A batch that contains it must be rejected the same way.
+    let body = bcs::to_bytes(&vec![valid_txn, invalid_txn]).unwrap();
+    let resp = context
+        .expect_status_code(400)
+        .post_bcs_txn("/transactions/batch", body)
+        .await;
+    assert_eq!(resp["message"].as_str().unwrap(), message);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_post_bcs_batch_rejects_transaction_over_depth_limit() {
+    let mut context = new_test_context(current_function_name!());
+    let account = context.gen_account();
+    let valid_txn = context.create_user_account(&account).await;
+
+    // Each nested struct type arg costs two BCS levels (TypeTag and StructTag), so six
+    // of them pass the 16-level limit while staying within TypeTag's own cap of 8.
+    let mut ty_arg = TypeTag::U8;
+    for _ in 0..6 {
+        ty_arg = TypeTag::Struct(Box::new(StructTag {
+            address: AccountAddress::ONE,
+            module: Identifier::new("option").unwrap(),
+            name: Identifier::new("Option").unwrap(),
+            type_args: vec![ty_arg],
+        }));
+    }
+    let deep_txn = account.sign_with_transaction_builder(
+        context
+            .transaction_factory()
+            .entry_function(EntryFunction::new(
+                ModuleId::new(AccountAddress::ONE, Identifier::new("coin").unwrap()),
+                Identifier::new("transfer").unwrap(),
+                vec![ty_arg],
+                vec![],
+            ))
+            .expiration_timestamp_secs(u64::MAX),
+    );
+    let resp = context
+        .expect_status_code(400)
+        .post_bcs_txn("/transactions", bcs::to_bytes(&deep_txn).unwrap())
+        .await;
+    let message = resp["message"].as_str().unwrap().to_owned();
+    assert!(message.contains("Failed to deserialize input into SignedTransaction"));
+
+    // The batch's Vec adds no depth, so the batch fails decoding with the same message.
+    // (Without the limit, the type-arg check would reject it with a different message.)
+    let body = bcs::to_bytes(&vec![valid_txn, deep_txn]).unwrap();
+    let resp = context
+        .expect_status_code(400)
+        .post_bcs_txn("/transactions/batch", body)
+        .await;
+    assert_eq!(resp["message"].as_str().unwrap(), message);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

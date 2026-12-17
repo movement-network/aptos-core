@@ -25,7 +25,12 @@ use move_core_types::{
         self, MoveStruct, MoveStructLayout, MoveTypeLayout, MoveValue, MASTER_ADDRESS_FIELD_OFFSET,
         MASTER_SIGNER_VARIANT, PERMISSIONED_SIGNER_VARIANT, PERMISSION_ADDRESS_FIELD_OFFSET,
     },
-    vm_status::{sub_status::NFE_VECTOR_ERROR_BASE, StatusCode},
+    vm_status::{
+        sub_status::{
+            unknown_invariant_violation::EINDEXED_REF_TAG_MISMATCH, NFE_VECTOR_ERROR_BASE,
+        },
+        StatusCode,
+    },
 };
 use serde::{
     de::{EnumAccess, Error as DeError, Unexpected, VariantAccess},
@@ -160,6 +165,8 @@ pub(crate) enum GlobalDataStatus {
 pub(crate) struct IndexedRef {
     idx: usize,
     container_ref: ContainerRef,
+    // The variant at borrow time, only for indexed enum field references.
+    tag: Option<VariantIndex>,
 }
 
 /// An umbrella enum for references. It is used to hide the internals of the public type
@@ -498,10 +505,24 @@ impl Container {
 }
 
 impl IndexedRef {
+    fn check_tag(&self) -> PartialVMResult<()> {
+        if let Some(tag) = self.tag {
+            if self.container_ref.container().enum_tag() != Some(tag) {
+                return Err(
+                    PartialVMError::new(StatusCode::UNKNOWN_INVARIANT_VIOLATION_ERROR)
+                        .with_sub_status(EINDEXED_REF_TAG_MISMATCH)
+                        .with_message("indexed reference variant tag mismatch".to_string()),
+                );
+            }
+        }
+        Ok(())
+    }
+
     fn copy_by_ref(&self) -> Self {
         Self {
             idx: self.idx,
             container_ref: self.container_ref.copy_by_ref(),
+            tag: self.tag,
         }
     }
 }
@@ -821,6 +842,8 @@ impl IndexedRef {
     fn equals(&self, other: &Self, depth: u64, max_depth: Option<u64>) -> PartialVMResult<bool> {
         use Container::*;
 
+        self.check_tag()?;
+        other.check_tag()?;
         check_depth(depth, max_depth)?;
         let res = match (
             self.container_ref.container(),
@@ -930,6 +953,8 @@ impl IndexedRef {
     ) -> PartialVMResult<Ordering> {
         use Container::*;
 
+        self.check_tag()?;
+        other.check_tag()?;
         let res = match (
             self.container_ref.container(),
             other.container_ref.container(),
@@ -1075,6 +1100,7 @@ impl IndexedRef {
     fn read_ref(self, depth: u64, max_depth: Option<u64>) -> PartialVMResult<Value> {
         use Container::*;
 
+        self.check_tag()?;
         let res = match self.container_ref.container() {
             Vec(r) => r.borrow()[self.idx].copy_value(depth + 1, max_depth)?,
             Struct(r) => r.borrow()[self.idx].copy_value(depth + 1, max_depth)?,
@@ -1208,6 +1234,7 @@ impl IndexedRef {
             _ => (),
         }
 
+        self.check_tag()?;
         match (self.container_ref.container(), &x.0) {
             (Container::Locals(r), _) | (Container::Vec(r), _) | (Container::Struct(r), _) => {
                 let mut v = r.borrow_mut();
@@ -1368,6 +1395,8 @@ impl IndexedRef {
     fn swap_values(self, other: Self) -> PartialVMResult<()> {
         use Container::*;
 
+        self.check_tag()?;
+        other.check_tag()?;
         macro_rules! swap {
             ($r1:ident, $r2:ident) => {{
                 if Rc::ptr_eq($r1, $r2) {
@@ -1521,7 +1550,7 @@ impl Reference {
  **************************************************************************************/
 
 impl ContainerRef {
-    fn borrow_elem(&self, idx: usize) -> PartialVMResult<ValueImpl> {
+    fn borrow_elem(&self, idx: usize, tag: Option<VariantIndex>) -> PartialVMResult<ValueImpl> {
         let len = self.container().len();
         if idx >= len {
             return Err(
@@ -1539,6 +1568,7 @@ impl ContainerRef {
                 let v = r.borrow();
                 match &v[idx] {
                     ValueImpl::Container(container) => {
+                        // Container references point directly at the child, not the enum slot.
                         let r = match self {
                             Self::Local(_) => Self::Local(container.copy_by_ref()),
                             Self::Global { status, .. } => Self::Global {
@@ -1561,6 +1591,7 @@ impl ContainerRef {
                     | ValueImpl::DelayedFieldID { .. } => ValueImpl::IndexedRef(IndexedRef {
                         idx,
                         container_ref: self.copy_by_ref(),
+                        tag,
                     }),
 
                     ValueImpl::ContainerRef(_) | ValueImpl::Invalid | ValueImpl::IndexedRef(_) => {
@@ -1582,6 +1613,7 @@ impl ContainerRef {
             | Container::VecBool(_) => ValueImpl::IndexedRef(IndexedRef {
                 idx,
                 container_ref: self.copy_by_ref(),
+                tag: None,
             }),
         })
     }
@@ -1589,7 +1621,7 @@ impl ContainerRef {
 
 impl StructRef {
     pub fn borrow_field(&self, idx: usize) -> PartialVMResult<Value> {
-        Ok(Value(self.0.borrow_elem(idx)?))
+        Ok(Value(self.0.borrow_elem(idx, None)?))
     }
 
     pub fn borrow_variant_field(
@@ -1600,7 +1632,7 @@ impl StructRef {
     ) -> PartialVMResult<Value> {
         let tag = self.get_variant_tag()?;
         if allowed.contains(&tag) {
-            Ok(Value(self.0.borrow_elem(idx + 1)?))
+            Ok(Value(self.0.borrow_elem(idx + 1, Some(tag))?))
         } else {
             Err(
                 PartialVMError::new(StatusCode::STRUCT_VARIANT_MISMATCH).with_message(format!(
@@ -1618,9 +1650,22 @@ impl StructRef {
     }
 
     fn get_variant_tag(&self) -> PartialVMResult<VariantIndex> {
-        let tag_ref = Value(self.0.borrow_elem(0)?).value_as::<Reference>()?;
-        let tag_value = tag_ref.read_ref()?;
-        tag_value.value_as::<u16>()
+        self.0.container().enum_tag().ok_or_else(|| {
+            PartialVMError::new(StatusCode::UNKNOWN_INVARIANT_VIOLATION_ERROR)
+                .with_message("invalid enum tag".to_string())
+        })
+    }
+}
+
+impl Container {
+    fn enum_tag(&self) -> Option<VariantIndex> {
+        match self {
+            Self::Struct(fields) => match fields.borrow().first() {
+                Some(ValueImpl::U16(tag)) => Some(*tag),
+                _ => None,
+            },
+            _ => None,
+        }
     }
 }
 
@@ -1656,6 +1701,7 @@ impl Locals {
             | ValueImpl::DelayedFieldID { .. } => Ok(Value(ValueImpl::IndexedRef(IndexedRef {
                 idx,
                 container_ref: ContainerRef::Local(Container::Locals(Rc::clone(&self.0))),
+                tag: None,
             }))),
 
             ValueImpl::ContainerRef(_) | ValueImpl::Invalid | ValueImpl::IndexedRef(_) => Err(
@@ -1668,7 +1714,10 @@ impl Locals {
 
 impl SignerRef {
     pub fn borrow_signer(&self) -> PartialVMResult<Value> {
-        Ok(Value(self.0.borrow_elem(1)?))
+        // Both signer variants use the same address field.
+        Ok(Value(
+            self.0.borrow_elem(MASTER_ADDRESS_FIELD_OFFSET, None)?,
+        ))
     }
 
     pub fn is_permissioned(&self) -> PartialVMResult<bool> {
@@ -2803,7 +2852,7 @@ impl VectorRef {
             return Err(PartialVMError::new(StatusCode::VECTOR_OPERATION_ERROR)
                 .with_sub_status(INDEX_OUT_OF_BOUNDS));
         }
-        Ok(Value(self.0.borrow_elem(idx)?))
+        Ok(Value(self.0.borrow_elem(idx, None)?))
     }
 
     /// Returns a RefCell reference to the underlying vector of a `&vector<u8>` value.
@@ -4579,17 +4628,18 @@ impl ContainerRef {
 
 impl IndexedRef {
     fn visit_impl(&self, visitor: &mut impl ValueVisitor, depth: u64) -> PartialVMResult<()> {
-        use ContainerRef::*;
-
-        let (container, is_global) = match &self.container_ref {
-            Local(container) => (container, false),
-            Global { container, .. } => (container, false),
-        };
-
-        if visitor.visit_ref(depth, is_global)? {
-            container.visit_indexed(visitor, depth, self.idx)?;
+        // Preserve existing visitor accounting for both local and global indexed references.
+        if visitor.visit_ref(depth, false)? {
+            self.visit_referent(visitor, depth)?;
         }
         Ok(())
+    }
+
+    fn visit_referent(&self, visitor: &mut impl ValueVisitor, depth: u64) -> PartialVMResult<()> {
+        self.check_tag()?;
+        self.container_ref
+            .container()
+            .visit_indexed(visitor, depth, self.idx)
     }
 }
 
@@ -4708,7 +4758,7 @@ impl Reference {
 
                 match self.0 {
                     ContainerRef(r) => r.container().visit_impl(visitor, 0),
-                    IndexedRef(r) => r.container_ref.container().visit_indexed(visitor, 0, r.idx),
+                    IndexedRef(r) => r.visit_referent(visitor, 0),
                 }
             }
         }

@@ -24,14 +24,14 @@ pub trait TypeView {
 pub trait ValueView {
     fn visit(&self, visitor: &mut impl ValueVisitor) -> PartialVMResult<()>;
 
-    /// Returns the abstract memory size of the value.
+    /// Returns the abstract memory size of the value, or the underlying traversal error.
     ///
     /// The concept of abstract memory size is not well-defined and is only kept for backward compatibility.
     /// New applications should avoid using this.
     ///
     /// TODO(Gas): Encourage clients to replicate this in their own repo and get this removed once
     ///            they are done.
-    fn legacy_abstract_memory_size(&self) -> AbstractMemorySize {
+    fn legacy_abstract_memory_size(&self) -> PartialVMResult<AbstractMemorySize> {
         use crate::values::{LEGACY_CONST_SIZE, LEGACY_REFERENCE_SIZE, LEGACY_STRUCT_SIZE};
 
         struct Acc(AbstractMemorySize);
@@ -158,10 +158,8 @@ pub trait ValueView {
         }
 
         let mut acc = Acc(0.into());
-        self.visit(&mut acc)
-            .expect("Legacy function: should not fail");
-
-        acc.0
+        self.visit(&mut acc)?;
+        Ok(acc.0)
     }
 }
 
@@ -254,7 +252,7 @@ impl<T> ValueView for &T
 where
     T: ValueView,
 {
-    fn legacy_abstract_memory_size(&self) -> AbstractMemorySize {
+    fn legacy_abstract_memory_size(&self) -> PartialVMResult<AbstractMemorySize> {
         <T as ValueView>::legacy_abstract_memory_size(*self)
     }
 
@@ -269,5 +267,36 @@ where
 {
     fn to_type_tag(&self) -> TypeTag {
         <T as TypeView>::to_type_tag(*self)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use move_binary_format::errors::PartialVMError;
+    use move_core_types::vm_status::{
+        sub_status::unknown_invariant_violation::EINDEXED_REF_TAG_MISMATCH, StatusCode,
+    };
+
+    struct FailingView;
+
+    impl ValueView for FailingView {
+        fn visit(&self, visitor: &mut impl ValueVisitor) -> PartialVMResult<()> {
+            visitor.visit_u64(0, 42)?;
+            Err(
+                PartialVMError::new(StatusCode::UNKNOWN_INVARIANT_VIOLATION_ERROR)
+                    .with_sub_status(EINDEXED_REF_TAG_MISMATCH),
+            )
+        }
+    }
+
+    #[test]
+    fn legacy_sizing_preserves_visit_error() {
+        let error = FailingView.legacy_abstract_memory_size().unwrap_err();
+        assert_eq!(
+            error.major_status(),
+            StatusCode::UNKNOWN_INVARIANT_VIOLATION_ERROR
+        );
+        assert_eq!(error.sub_status(), Some(EINDEXED_REF_TAG_MISMATCH));
     }
 }

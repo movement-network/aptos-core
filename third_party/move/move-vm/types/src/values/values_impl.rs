@@ -506,16 +506,23 @@ impl Container {
 
 impl IndexedRef {
     fn check_tag(&self) -> PartialVMResult<()> {
-        if let Some(tag) = self.tag {
-            if self.container_ref.container().enum_tag() != Some(tag) {
-                return Err(
-                    PartialVMError::new(StatusCode::UNKNOWN_INVARIANT_VIOLATION_ERROR)
-                        .with_sub_status(EINDEXED_REF_TAG_MISMATCH)
-                        .with_message("indexed reference variant tag mismatch".to_string()),
-                );
-            }
+        match self.tag {
+            Some(expected) => {
+                Self::validate_tag(expected, self.container_ref.container().enum_tag())
+            },
+            None => Ok(()),
         }
-        Ok(())
+    }
+
+    fn validate_tag(expected: VariantIndex, actual: Option<VariantIndex>) -> PartialVMResult<()> {
+        if actual == Some(expected) {
+            return Ok(());
+        }
+        Err(
+            PartialVMError::new(StatusCode::UNKNOWN_INVARIANT_VIOLATION_ERROR)
+                .with_sub_status(EINDEXED_REF_TAG_MISMATCH)
+                .with_message("indexed reference variant tag mismatch".to_string()),
+        )
     }
 
     fn copy_by_ref(&self) -> Self {
@@ -523,6 +530,24 @@ impl IndexedRef {
             idx: self.idx,
             container_ref: self.container_ref.copy_by_ref(),
             tag: self.tag,
+        }
+    }
+}
+
+#[cfg(test)]
+mod indexed_ref_tag_tests {
+    use super::*;
+
+    #[test]
+    fn validate_indexed_ref_tag() {
+        assert!(IndexedRef::validate_tag(1, Some(1)).is_ok());
+        for actual in [Some(2), None] {
+            let error = IndexedRef::validate_tag(1, actual).unwrap_err();
+            assert_eq!(
+                error.major_status(),
+                StatusCode::UNKNOWN_INVARIANT_VIOLATION_ERROR
+            );
+            assert_eq!(error.sub_status(), Some(EINDEXED_REF_TAG_MISMATCH));
         }
     }
 }
@@ -2856,11 +2881,13 @@ impl VectorRef {
     }
 
     /// Returns a RefCell reference to the underlying vector of a `&vector<u8>` value.
-    pub fn as_bytes_ref(&self) -> std::cell::Ref<'_, Vec<u8>> {
-        let c = self.0.container();
-        match c {
-            Container::VecU8(r) => r.borrow(),
-            _ => panic!("can only be called on vector<u8>"),
+    pub fn as_bytes_ref(&self) -> PartialVMResult<std::cell::Ref<'_, Vec<u8>>> {
+        if let Container::VecU8(r) = self.0.container() {
+            Ok(r.borrow())
+        } else {
+            Err(PartialVMError::new_invariant_violation(
+                "can only be called on vector<u8>",
+            ))
         }
     }
 

@@ -123,6 +123,7 @@ use move_core_types::{
     transaction_argument::convert_txn_args,
     value::{serialize_values, MoveTypeLayout, MoveValue},
     vm_status::{
+        sub_status::unknown_invariant_violation,
         StatusCode::{ACCOUNT_AUTHENTICATION_GAS_LIMIT_EXCEEDED, OUT_OF_GAS},
         StatusType,
     },
@@ -2604,14 +2605,19 @@ impl AptosVM {
                                 vm_status,
                             );
                             },
-                        // Paranoid mode failure but with reference counting
+                        // Runtime reference safety failures.
                         StatusCode::UNKNOWN_INVARIANT_VIOLATION_ERROR
-                        if vm_status.sub_status()
-                            == Some(move_core_types::vm_status::sub_status::unknown_invariant_violation::EREFERENCE_COUNTING_FAILURE) =>
+                        if matches!(
+                            vm_status.sub_status(),
+                            Some(
+                                unknown_invariant_violation::EREFERENCE_COUNTING_FAILURE
+                                    | unknown_invariant_violation::EINDEXED_REF_TAG_MISMATCH
+                            )
+                        ) =>
                             {
                                 error!(
                                 *log_context,
-                                "[aptos_vm] Transaction breaking paranoid mode. txn: {:?}, status: {:?}",
+                                "[aptos_vm] Transaction breaking runtime reference safety check. txn: {:?}, status: {:?}",
                                 bcs::to_bytes::<SignedTransaction>(txn),
                                 vm_status,
                             );

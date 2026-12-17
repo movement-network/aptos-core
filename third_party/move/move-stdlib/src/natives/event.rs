@@ -35,7 +35,7 @@ fn native_write_to_event_store(
     debug_assert!(arguments.len() == 3);
 
     let msg = arguments.pop_back().unwrap();
-    let cost = gas_params.unit_cost * std::cmp::max(msg.legacy_abstract_memory_size(), 1.into());
+    let cost = gas_params.unit_cost * std::cmp::max(msg.legacy_abstract_memory_size()?, 1.into());
 
     Ok(NativeResult::ok(cost, smallvec![]))
 }

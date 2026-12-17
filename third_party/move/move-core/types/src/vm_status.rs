@@ -1045,6 +1045,9 @@ pub mod sub_status {
 
         // Reference safety checks failure
         pub const EREFERENCE_COUNTING_FAILURE: u64 = 0x2;
+
+        /// An indexed enum field reference no longer matches its variant.
+        pub const EINDEXED_REF_TAG_MISMATCH: u64 = 0x4;
     }
 
     pub mod type_resolution_failure {

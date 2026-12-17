@@ -5,7 +5,7 @@
 use crate::{loaded_data::runtime_types::TypeBuilder, values::*, views::*};
 use claims::{assert_err, assert_ok};
 use move_binary_format::errors::*;
-use move_core_types::{account_address::AccountAddress, u256::U256};
+use move_core_types::{account_address::AccountAddress, u256::U256, vm_status::StatusCode};
 
 #[test]
 fn locals() -> PartialVMResult<()> {
@@ -107,8 +107,8 @@ fn enum_indexed_field_references() -> PartialVMResult<()> {
     assert!(field.compare(&rhs_field()?)?.is_lt());
     let copied = copied.value_as::<Reference>()?;
     assert_eq!(
-        copied.value_view().legacy_abstract_memory_size(),
-        Value::u64(10).legacy_abstract_memory_size()
+        copied.value_view().legacy_abstract_memory_size()?,
+        Value::u64(10).legacy_abstract_memory_size()?
     );
     assert_eq!(copied.read_ref()?.value_as::<u64>()?, 10);
     drop(field);
@@ -139,6 +139,22 @@ fn enum_container_field_preserves_global_writeback() -> PartialVMResult<()> {
     field()?.write_ref(Value::vector_u8([3, 4]))?;
     assert!(global.is_mutated());
     assert!(field()?.read_ref()?.equals(&Value::vector_u8([3, 4]))?);
+    Ok(())
+}
+
+#[test]
+fn denied_variant_borrow_preserves_cached_value() -> PartialVMResult<()> {
+    let global = GlobalValue::cached(Value::struct_(Struct::pack_variant(1, [Value::u64(42)])))?;
+    let enum_ref = global.borrow_global()?.value_as::<StructRef>()?;
+    let tag_name = |tag: u16| tag.to_string();
+
+    let error = assert_err!(enum_ref.borrow_variant_field(&[2], 0, &tag_name));
+    assert_eq!(error.major_status(), StatusCode::STRUCT_VARIANT_MISMATCH);
+    assert!(!global.is_mutated());
+    let field = enum_ref
+        .borrow_variant_field(&[1], 0, &tag_name)?
+        .value_as::<Reference>()?;
+    assert_eq!(field.read_ref()?.value_as::<u64>()?, 42);
     Ok(())
 }
 
@@ -197,22 +213,22 @@ fn legacy_ref_abstract_memory_size_consistency() -> PartialVMResult<()> {
 
     locals.store_loc(0, Value::u128(0), false)?;
     let r = locals.borrow_loc(0)?;
-    assert_eq!(r.legacy_abstract_memory_size(), r.legacy_size());
+    assert_eq!(r.legacy_abstract_memory_size()?, r.legacy_size());
 
     locals.store_loc(1, Value::vector_u8([1, 2, 3]), false)?;
     let r = locals.borrow_loc(1)?;
-    assert_eq!(r.legacy_abstract_memory_size(), r.legacy_size());
+    assert_eq!(r.legacy_abstract_memory_size()?, r.legacy_size());
 
     // Actual limits for type builder are irrelevant for the test.
     let u8_ty = TypeBuilder::with_limits(10, 10).create_u8_ty();
 
     let r: VectorRef = r.value_as()?;
     let r = r.borrow_elem(0, &u8_ty)?;
-    assert_eq!(r.legacy_abstract_memory_size(), r.legacy_size());
+    assert_eq!(r.legacy_abstract_memory_size()?, r.legacy_size());
 
     locals.store_loc(2, Value::struct_(Struct::pack([])), false)?;
     let r: Reference = locals.borrow_loc(2)?.value_as()?;
-    assert_eq!(r.legacy_abstract_memory_size(), r.legacy_size());
+    assert_eq!(r.legacy_abstract_memory_size()?, r.legacy_size());
 
     Ok(())
 }
@@ -225,7 +241,7 @@ fn legacy_struct_abstract_memory_size_consistency() -> PartialVMResult<()> {
     ];
 
     for s in &structs {
-        assert_eq!(s.legacy_abstract_memory_size(), s.legacy_size());
+        assert_eq!(s.legacy_abstract_memory_size()?, s.legacy_size());
     }
 
     Ok(())
@@ -256,7 +272,7 @@ fn legacy_val_abstract_memory_size_consistency() -> PartialVMResult<()> {
 
     let mut locals = Locals::new(vals.len());
     for (idx, val) in vals.into_iter().enumerate() {
-        let val_size_new = val.legacy_abstract_memory_size();
+        let val_size_new = val.legacy_abstract_memory_size()?;
         let val_size_old = val.legacy_size();
         assert_eq!(val_size_new, val_size_old);
 
@@ -266,7 +282,7 @@ fn legacy_val_abstract_memory_size_consistency() -> PartialVMResult<()> {
             .borrow_loc(idx)?
             .value_as::<Reference>()?
             .value_view()
-            .legacy_abstract_memory_size();
+            .legacy_abstract_memory_size()?;
 
         assert_eq!(val_size_through_ref, val_size_old)
     }

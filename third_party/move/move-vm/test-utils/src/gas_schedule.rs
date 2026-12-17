@@ -299,15 +299,15 @@ impl GasMeter for GasStatus {
     }
 
     fn charge_copy_loc(&mut self, val: impl ValueView) -> PartialVMResult<()> {
-        self.charge_instr_with_size(Opcodes::COPY_LOC, val.legacy_abstract_memory_size())
+        self.charge_instr_with_size(Opcodes::COPY_LOC, val.legacy_abstract_memory_size()?)
     }
 
     fn charge_move_loc(&mut self, val: impl ValueView) -> PartialVMResult<()> {
-        self.charge_instr_with_size(Opcodes::MOVE_LOC, val.legacy_abstract_memory_size())
+        self.charge_instr_with_size(Opcodes::MOVE_LOC, val.legacy_abstract_memory_size()?)
     }
 
     fn charge_store_loc(&mut self, val: impl ValueView) -> PartialVMResult<()> {
-        self.charge_instr_with_size(Opcodes::ST_LOC, val.legacy_abstract_memory_size())
+        self.charge_instr_with_size(Opcodes::ST_LOC, val.legacy_abstract_memory_size()?)
     }
 
     fn charge_pack(
@@ -322,9 +322,8 @@ impl GasMeter for GasStatus {
             } else {
                 Opcodes::PACK
             },
-            args.fold(field_count, |acc, val| {
-                acc + val.legacy_abstract_memory_size()
-            }),
+            args.map(|val| val.legacy_abstract_memory_size())
+                .try_fold(field_count, |acc, size| size.map(|size| acc + size))?,
         )
     }
 
@@ -340,14 +339,13 @@ impl GasMeter for GasStatus {
             } else {
                 Opcodes::UNPACK
             },
-            args.fold(field_count, |acc, val| {
-                acc + val.legacy_abstract_memory_size()
-            }),
+            args.map(|val| val.legacy_abstract_memory_size())
+                .try_fold(field_count, |acc, size| size.map(|size| acc + size))?,
         )
     }
 
     fn charge_read_ref(&mut self, ref_val: impl ValueView) -> PartialVMResult<()> {
-        self.charge_instr_with_size(Opcodes::READ_REF, ref_val.legacy_abstract_memory_size())
+        self.charge_instr_with_size(Opcodes::READ_REF, ref_val.legacy_abstract_memory_size()?)
     }
 
     fn charge_write_ref(
@@ -355,20 +353,20 @@ impl GasMeter for GasStatus {
         new_val: impl ValueView,
         _old_val: impl ValueView,
     ) -> PartialVMResult<()> {
-        self.charge_instr_with_size(Opcodes::WRITE_REF, new_val.legacy_abstract_memory_size())
+        self.charge_instr_with_size(Opcodes::WRITE_REF, new_val.legacy_abstract_memory_size()?)
     }
 
     fn charge_eq(&mut self, lhs: impl ValueView, rhs: impl ValueView) -> PartialVMResult<()> {
         self.charge_instr_with_size(
             Opcodes::EQ,
-            lhs.legacy_abstract_memory_size() + rhs.legacy_abstract_memory_size(),
+            lhs.legacy_abstract_memory_size()? + rhs.legacy_abstract_memory_size()?,
         )
     }
 
     fn charge_neq(&mut self, lhs: impl ValueView, rhs: impl ValueView) -> PartialVMResult<()> {
         self.charge_instr_with_size(
             Opcodes::NEQ,
-            lhs.legacy_abstract_memory_size() + rhs.legacy_abstract_memory_size(),
+            lhs.legacy_abstract_memory_size()? + rhs.legacy_abstract_memory_size()?,
         )
     }
 
@@ -440,7 +438,7 @@ impl GasMeter for GasStatus {
                 MOVE_FROM
             };
 
-            self.charge_instr_with_size(op, val.legacy_abstract_memory_size())?;
+            self.charge_instr_with_size(op, val.legacy_abstract_memory_size()?)?;
         }
 
         Ok(())
@@ -458,7 +456,7 @@ impl GasMeter for GasStatus {
         let op = if is_generic { MOVE_TO_GENERIC } else { MOVE_TO };
 
         if is_success {
-            self.charge_instr_with_size(op, val.legacy_abstract_memory_size())?;
+            self.charge_instr_with_size(op, val.legacy_abstract_memory_size()?)?;
         }
 
         Ok(())
@@ -498,7 +496,7 @@ impl GasMeter for GasStatus {
         _ty: impl TypeView,
         val: impl ValueView,
     ) -> PartialVMResult<()> {
-        self.charge_instr_with_size(Opcodes::VEC_PUSH_BACK, val.legacy_abstract_memory_size())
+        self.charge_instr_with_size(Opcodes::VEC_PUSH_BACK, val.legacy_abstract_memory_size()?)
     }
 
     fn charge_vec_pop_back(
@@ -918,3 +916,38 @@ pub static INITIAL_COST_SCHEDULE: Lazy<CostTable> = Lazy::new(|| {
 
     new_from_instructions(instrs)
 });
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use move_core_types::vm_status::sub_status::unknown_invariant_violation::EINDEXED_REF_TAG_MISMATCH;
+    use move_vm_types::{values::Value, views::ValueVisitor};
+
+    struct FailingView;
+
+    impl ValueView for FailingView {
+        fn visit(&self, _: &mut impl ValueVisitor) -> PartialVMResult<()> {
+            Err(
+                PartialVMError::new(StatusCode::UNKNOWN_INVARIANT_VIOLATION_ERROR)
+                    .with_sub_status(EINDEXED_REF_TAG_MISMATCH),
+            )
+        }
+    }
+
+    #[test]
+    fn read_ref_sizing_error_preserves_gas_balance() -> PartialVMResult<()> {
+        let mut meter = GasStatus::new(INITIAL_COST_SCHEDULE.clone(), Gas::new(100));
+        let before = meter.gas_left;
+        let error = meter.charge_read_ref(FailingView).unwrap_err();
+        assert_eq!(
+            error.major_status(),
+            StatusCode::UNKNOWN_INVARIANT_VIOLATION_ERROR
+        );
+        assert_eq!(error.sub_status(), Some(EINDEXED_REF_TAG_MISMATCH));
+        assert_eq!(meter.gas_left, before);
+
+        meter.charge_read_ref(Value::u64(42))?;
+        assert!(meter.gas_left < before);
+        Ok(())
+    }
+}

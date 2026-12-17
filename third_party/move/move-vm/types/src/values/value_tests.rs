@@ -91,6 +91,58 @@ fn struct_borrow_field() -> PartialVMResult<()> {
 }
 
 #[test]
+fn enum_indexed_field_references() -> PartialVMResult<()> {
+    let mut locals = Locals::new(2);
+    let new_enum = |tag, n| Value::struct_(Struct::pack_variant(tag, [Value::u64(n)]));
+    locals.store_loc(0, new_enum(1, 10), false)?;
+    locals.store_loc(1, new_enum(2, 20), false)?;
+    let lhs = locals.borrow_loc(0)?.value_as::<StructRef>()?;
+    let rhs = locals.borrow_loc(1)?.value_as::<StructRef>()?;
+    let lhs_field = || lhs.borrow_variant_field(&[1, 2], 0, &|tag| tag.to_string());
+    let rhs_field = || rhs.borrow_variant_field(&[1, 2], 0, &|tag| tag.to_string());
+
+    let field = lhs_field()?;
+    let copied = field.copy_value_with_depth(10)?;
+    assert!(field.equals(&copied)?);
+    assert!(field.compare(&rhs_field()?)?.is_lt());
+    let copied = copied.value_as::<Reference>()?;
+    assert_eq!(
+        copied.value_view().legacy_abstract_memory_size(),
+        Value::u64(10).legacy_abstract_memory_size()
+    );
+    assert_eq!(copied.read_ref()?.value_as::<u64>()?, 10);
+    drop(field);
+
+    let lhs_ref = || lhs_field()?.value_as::<Reference>();
+    let rhs_ref = || rhs_field()?.value_as::<Reference>();
+    lhs_ref()?.write_ref(Value::u64(30))?;
+    lhs_ref()?.swap_values(rhs_ref()?)?;
+    assert_eq!(lhs_ref()?.read_ref()?.value_as::<u64>()?, 20);
+    assert_eq!(rhs_ref()?.read_ref()?.value_as::<u64>()?, 30);
+    Ok(())
+}
+
+#[test]
+fn enum_container_field_preserves_global_writeback() -> PartialVMResult<()> {
+    let value = Struct::pack_variant(1, [Value::vector_u8([1, 2])]);
+    let global = GlobalValue::cached(Value::struct_(value))?;
+    let enum_ref = global.borrow_global()?.value_as::<StructRef>()?;
+    let field = || {
+        enum_ref
+            .borrow_variant_field(&[1], 0, &|tag| tag.to_string())?
+            .value_as::<Reference>()
+    };
+
+    assert!(field()?.read_ref()?.equals(&Value::vector_u8([1, 2]))?);
+    assert!(!global.is_mutated());
+
+    field()?.write_ref(Value::vector_u8([3, 4]))?;
+    assert!(global.is_mutated());
+    assert!(field()?.read_ref()?.equals(&Value::vector_u8([3, 4]))?);
+    Ok(())
+}
+
+#[test]
 fn struct_borrow_nested() -> PartialVMResult<()> {
     let mut locals = Locals::new(1);
 
